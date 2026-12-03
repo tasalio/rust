@@ -2,7 +2,7 @@
 name = "tasalio"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT"
 description = "Errors, events, logs, traces and heartbeats for Rust services, sent to Tasalio"
 repository = "https://github.com/tasalio/rust"
