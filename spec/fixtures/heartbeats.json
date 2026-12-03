@@ -3,7 +3,8 @@
   "version": 1,
   "$notes": {
     "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
-    "items": "Requests to /v1/check-ins are matched as `checkIn: {token, signal, rid, body}`; `signal` is empty for a finish, else `start`, `fail` or the exit code."
+    "items": "Requests to /v1/check-ins are matched as `checkIn: {token, signal, rid, body}`; `signal` is empty for a finish, else `start`, `fail` or the exit code.",
+    "flush": "Each scenario ends with flush: an SDK that queues pings sends them there (SPEC section 11)."
   },
   "scenarios": [
     {
@@ -24,6 +25,9 @@
             }
           ],
           "returns": "done"
+        },
+        {
+          "do": "flush"
         }
       ],
       "expect": {
@@ -67,6 +71,9 @@
             }
           ],
           "throws": "sync broke"
+        },
+        {
+          "do": "flush"
         }
       ],
       "expect": {
@@ -99,6 +106,9 @@
             "tok1",
             3
           ]
+        },
+        {
+          "do": "flush"
         }
       ],
       "expect": {
@@ -138,6 +148,9 @@
             }
           ],
           "returns": 7
+        },
+        {
+          "do": "flush"
         }
       ],
       "expect": {
