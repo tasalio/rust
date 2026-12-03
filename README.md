@@ -1,4 +1,53 @@
-# tasalio
+<!-- tasalio:header -->
+<p align="center">
+  <a href="https://tasalio.com" target="_blank">
+    <picture>
+      <source srcset=".github/readme/logo-white.svg" media="(prefers-color-scheme: dark)" />
+      <img src=".github/readme/logo.svg" alt="Tasalio" width="260" />
+    </picture>
+  </a>
+</p>
+<p align="center">Your whole product, run from your coding agent.</p>
+<p align="center">
+  <a href="https://github.com/tasalio/rust/actions/workflows/ci.yml"><img src="https://github.com/tasalio/rust/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0E9F5B" alt="MIT licence" /></a>
+</p>
+
+# What's Tasalio?
+
+Tasalio is error tracking, session replay, logs, traces, product and web analytics, and uptime checks in one place, built for your coding agent to read and act on. Claude Code, Cursor or Codex connects to the [Tasalio MCP server](https://tasalio.com/docs/mcp), reads the errors, sessions, logs, traces and events of the same users, and writes the fix. After the release, Tasalio checks whether the error came back. Hosted in Helsinki, Finland.
+
+<p align="center">
+  <img src=".github/readme/errors.png" width="270" alt="An error with the line that broke" />
+  <img src=".github/readme/logs.png" width="270" alt="Logs" />
+  <img src=".github/readme/traces.png" width="270" alt="Traces" />
+  <img src=".github/readme/web-analytics.png" width="270" alt="Web analytics" />
+  <img src=".github/readme/overview.png" width="270" alt="A project at a glance" />
+</p>
+
+## Official Tasalio SDKs
+
+<p align="center">
+  <a href="https://github.com/tasalio/js"><img src=".github/readme/sdk-pills/javascript.svg" height="40" alt="JavaScript" /></a>
+  <a href="https://github.com/tasalio/js"><img src=".github/readme/sdk-pills/next-js.svg" height="40" alt="Next.js" /></a>
+  <a href="https://github.com/tasalio/js"><img src=".github/readme/sdk-pills/node-js.svg" height="40" alt="Node.js" /></a>
+  <a href="https://github.com/tasalio/js"><img src=".github/readme/sdk-pills/tanstack-start.svg" height="40" alt="TanStack Start" /></a>
+  <a href="https://github.com/tasalio/php"><img src=".github/readme/sdk-pills/php.svg" height="40" alt="PHP" /></a>
+  <a href="https://github.com/tasalio/php"><img src=".github/readme/sdk-pills/laravel.svg" height="40" alt="Laravel" /></a>
+  <a href="https://github.com/tasalio/php"><img src=".github/readme/sdk-pills/symfony.svg" height="40" alt="Symfony" /></a>
+  <a href="https://github.com/tasalio/python"><img src=".github/readme/sdk-pills/python.svg" height="40" alt="Python" /></a>
+  <a href="https://github.com/tasalio/python"><img src=".github/readme/sdk-pills/django.svg" height="40" alt="Django" /></a>
+  <a href="https://github.com/tasalio/python"><img src=".github/readme/sdk-pills/fastapi.svg" height="40" alt="FastAPI" /></a>
+  <a href="https://github.com/tasalio/ruby"><img src=".github/readme/sdk-pills/ruby.svg" height="40" alt="Ruby" /></a>
+  <a href="https://github.com/tasalio/ruby"><img src=".github/readme/sdk-pills/rails.svg" height="40" alt="Rails" /></a>
+  <a href="https://github.com/tasalio/go"><img src=".github/readme/sdk-pills/go.svg" height="40" alt="Go" /></a>
+  <a href="https://github.com/tasalio/rust"><img src=".github/readme/sdk-pills/rust.svg" height="40" alt="Rust" /></a>
+  <a href="https://github.com/tasalio/cli"><img src=".github/readme/sdk-pills/cli.svg" height="40" alt="CLI" /></a>
+  <a href="https://github.com/tasalio/agent"><img src=".github/readme/sdk-pills/coding-agents.svg" height="40" alt="Coding agents" /></a>
+</p>
+
+# Official Tasalio SDK for Rust
+<!-- /tasalio:header -->
 
 Errors, events, logs, traces and heartbeats from Rust services, sent to [Tasalio](https://tasalio.com).
 
@@ -184,3 +233,13 @@ Add this to your `AGENTS.md`:
 ```
 
 MSRV: Rust 1.85. MIT licence.
+
+<!-- tasalio:footer -->
+# Resources
+
+- [Documentation](https://tasalio.com/docs)
+- [Connect your coding agent](https://tasalio.com/docs/mcp)
+- [The wire format](https://tasalio.com/api.md)
+- [How every Tasalio SDK behaves](https://github.com/tasalio/spec)
+- [Bug tracker](https://github.com/tasalio/rust/issues)
+<!-- /tasalio:footer -->
