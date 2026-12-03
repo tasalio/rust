@@ -1,0 +1,186 @@
+# tasalio
+
+Errors, events, logs, traces and heartbeats from Rust services, sent to [Tasalio](https://tasalio.com).
+
+```toml
+[dependencies]
+tasalio = { version = "0.1", features = ["axum", "tracing"] }
+```
+
+```rust,no_run
+fn main() {
+    let tasalio = tasalio::init(tasalio::Options {
+        key: Some("tsl_sk_...".into()), // or TASALIO_KEY
+        release: Some(tasalio::release!().into()),
+        ..Default::default()
+    });
+
+    tasalio.track("signed_up", serde_json::json!({ "plan": "pro" }));
+    if let Err(err) = "x".parse::<u32>() {
+        tasalio.capture_error(&err);
+    }
+} // the guard closes the client here and sends what is queued
+```
+
+`init` installs a panic hook and returns a guard: keep it alive for the life of `main`. Anywhere else,
+`tasalio::client()` returns the client of the current request, or the global one.
+
+Use the secret key (`tsl_sk_`). With the public key (`tsl_pk_`) only events and errors are sent, and
+logs and traces stay off. Without a key the SDK logs one error and does nothing.
+
+## Features
+
+| Feature | What it adds |
+|---|---|
+| `rustls` (default) | TLS for the built-in sender |
+| `axum`, `tower` | `tower::TasalioLayer`: a scope, a SERVER span and error capture per request; axum's matched route |
+| `actix` | `actix::Tasalio` middleware, the same for actix-web |
+| `tracing` | `tracing::layer(&client)`: events become OTLP logs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
+| `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
+| `reqwest` | `reqwest::TasalioMiddleware` for `reqwest-middleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
+
+Without features the crate needs only `serde_json`, `flate2` and `ureq`, and no async runtime: a
+background thread sends batches. We chose ureq because it is blocking (no runtime to start or share
+with the app), small, uses rustls instead of the system's OpenSSL, and lets us turn off redirects,
+which the ingest protocol forbids following.
+
+## Axum
+
+```rust,ignore
+use tracing_subscriber::prelude::*;
+
+let tasalio = tasalio::init(tasalio::Options::default());
+tracing_subscriber::registry()
+    .with(tracing_subscriber::fmt::layer())
+    .with(tasalio::tracing::layer(&tasalio))
+    .init();
+
+let app = axum::Router::new()
+    .route("/users/{id}", axum::routing::get(user))
+    .layer(tasalio::tower::TasalioLayer::new(&tasalio));
+
+async fn user(axum::extract::Path(id): axum::extract::Path<String>) -> String {
+    tasalio::client().set_user(Some(&id));
+    id
+}
+```
+
+Each request gets its own scope: user, tags and breadcrumbs set in a handler stay with that request.
+The layer reads `traceparent` and `baggage` (`tasalio.device_id`, `tasalio.session_id`), then the
+`tsl_did` and `tsl_ses` cookies, so a visitor's device and session from the browser SDK reach your
+server's errors and events. A panic in a handler is reported unhandled; a 5xx answer marks the span
+as an error.
+
+## Actix
+
+```rust,ignore
+let tasalio = tasalio::init(tasalio::Options::default());
+let client = tasalio.0.clone();
+actix_web::HttpServer::new(move || {
+    actix_web::App::new()
+        .wrap(tasalio::actix::Tasalio::new(&client))
+        .route("/users/{id}", actix_web::web::get().to(user))
+})
+```
+
+An error a handler returns that becomes a 5xx is reported with mechanism `framework`.
+
+## Spawned tasks
+
+The scope follows the request's future. To carry it into work you spawn, wrap the future:
+
+```rust,ignore
+tokio::spawn(tasalio::bind(async move { send_receipt().await }));
+```
+
+Outside a request, `client.enter_scope(|| ..)` (or `enter_scope_async`) starts a fresh scope and
+trace for one unit of work, such as a queue message.
+
+## Users and events
+
+```rust,no_run
+let tasalio = tasalio::client();
+tasalio.identify("42", serde_json::json!({ "plan": "pro" }), serde_json::json!({ "first_seen": "2026-12-03" }));
+tasalio.track("invoice_paid", serde_json::json!({ "amount": 120 }));
+tasalio.set_tag("region", "eu");
+tasalio.reset(); // on logout: forgets the user, keeps the device
+```
+
+## Heartbeats
+
+```rust,ignore
+// a plain loop
+loop {
+    tasalio.heartbeat("<token>", async { rebuild_index().await }).await?;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+}
+
+// tokio-cron-scheduler
+scheduler.add(Job::new_async("0 0 * * * *", |_, _| Box::pin(async {
+    let _ = tasalio::client().heartbeat("<token>", rebuild_index()).await;
+}))?).await?;
+```
+
+`heartbeat` (and `with_heartbeat` for blocking jobs) pings start, then ok or fail with the job's
+error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself.
+
+## Flush and close
+
+`flush(timeout)` waits until what is queued is sent and returns `true` when all of it was accepted.
+`close(timeout)` does the same, then refuses new work; the guard calls it on drop.
+`std::process::exit` skips destructors, so call `tasalio.close(None)` before it.
+
+## Options
+
+Every option has a default; `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `TASALIO_DEBUG`,
+`TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE` and `TASALIO_TRACES_SAMPLE_RATE` fill
+what the code leaves out. Code wins over the environment.
+
+| Option | Default | |
+|---|---|---|
+| `key` | `TASALIO_KEY` | `tsl_sk_` secret key |
+| `host` | `https://in.tasalio.com` | Ingest address |
+| `enabled` | `true` | `false` sends nothing |
+| `debug` | `false` | Log what the SDK does |
+| `release` | git SHA from the platform's env var | Use `tasalio::release!()` for `name@version` |
+| `environment` | `production` | |
+| `service` | the executable's name | `service.name` on logs and spans |
+| `errors`, `events`, `logs`, `traces` | `true` | Turn a product off |
+| `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
+| `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
+| `max_queue_size` | `1000` | Records kept while the host is down; the oldest go first |
+| `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
+| `send_default_pii` | `false` | Keep auth, cookie and IP headers in request data |
+| `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
+| `ignore_errors` | | Errors whose type or message contains one of these are dropped |
+| `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (as JSON) or return `None` to drop it |
+| `default_integrations` | `true` | The panic hook |
+| `trace_propagation_targets` | none | Hosts that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
+| `tags` | | Tags on every record |
+| `logger` | `tracing` with target `tasalio`, else stderr | Where the SDK's own warnings go |
+| `transport` | ureq | Your own HTTP sender |
+
+## File and line in release builds
+
+Backtraces come from `std::backtrace`, so release builds report function names (symbols are kept
+unless you strip them). For file and line too, keep line tables, which cost little:
+
+```toml
+[profile.release]
+debug = "line-tables-only"
+```
+
+Uploading debug files for symbolication is not supported yet. Backtraces are captured even when
+`RUST_BACKTRACE` is unset.
+
+## For AI agents
+
+Add this to your `AGENTS.md`:
+
+```markdown
+- Errors, events, logs and traces go to Tasalio through the `tasalio` crate. Init once in main
+  (`let _tasalio = tasalio::init(..)`), then use `tasalio::client()`. Don't log secrets in event
+  properties. Spawned tasks need `tasalio::bind(future)` to keep the request's user and trace.
+```
+
+MSRV: Rust 1.85. MIT licence.

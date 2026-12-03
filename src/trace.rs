@@ -1,0 +1,145 @@
+//! The small tracer: W3C headers in and out, spans and log records as OTLP/JSON.
+
+use crate::util;
+use serde_json::{Map, Value, json};
+
+pub(crate) const SERVER: u8 = 2;
+pub(crate) const CLIENT: u8 = 3;
+pub(crate) const INTERNAL: u8 = 1;
+
+/// `00-<trace>-<span>-<flags>`: (trace id, parent span id, sampled).
+pub(crate) fn parse_traceparent(header: &str) -> Option<(String, String, bool)> {
+    let parts: Vec<&str> = header.trim().split('-').collect();
+    let [version, trace, span, flags, ..] = parts.as_slice() else { return None };
+    let hex =
+        |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit()) && s.bytes().any(|b| b != b'0');
+    if version.len() != 2 || *version == "ff" || !hex(trace, 32) || !hex(span, 16) || flags.len() != 2 {
+        return None;
+    }
+    let flags = u8::from_str_radix(flags, 16).ok()?;
+    Some((trace.to_lowercase(), span.to_lowercase(), flags & 1 == 1))
+}
+
+/// `tasalio.device_id` and `tasalio.session_id` from a `baggage` header, still unvalidated.
+pub(crate) fn parse_baggage(header: &str) -> (Option<String>, Option<String>) {
+    let mut out = (None, None);
+    for member in header.split(',') {
+        let Some((key, value)) = member.split(';').next().and_then(|kv| kv.split_once('=')) else { continue };
+        let value = util::percent_decode(value.trim());
+        match key.trim() {
+            "tasalio.device_id" => out.0 = Some(value),
+            "tasalio.session_id" => out.1 = Some(value),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `tsl_did` and the session part of `tsl_ses` from a `Cookie` header.
+pub(crate) fn parse_cookies(header: &str) -> (Option<String>, Option<String>) {
+    let mut out = (None, None);
+    for pair in header.split(';') {
+        let Some((name, value)) = pair.split_once('=') else { continue };
+        let value = util::percent_decode(value.trim());
+        match name.trim() {
+            "tsl_did" => out.0 = Some(value),
+            "tsl_ses" => out.1 = value.split('.').next().map(str::to_owned),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn host_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if authority.starts_with('[') {
+        return authority.split(']').next().map_or(authority, |h| &authority[..h.len() + 1]);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+pub(crate) fn without_query(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// One OTLP `KeyValue`.
+pub(crate) fn attribute(key: &str, value: &Value) -> Value {
+    let value = match value {
+        Value::String(s) => json!({ "stringValue": s }),
+        Value::Bool(b) => json!({ "boolValue": b }),
+        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
+        Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
+        Value::Null => json!({ "stringValue": "" }),
+        other => json!({ "stringValue": other.to_string() }),
+    };
+    json!({ "key": key, "value": value })
+}
+
+pub(crate) fn attributes(map: &Map<String, Value>) -> Value {
+    Value::Array(map.iter().map(|(k, v)| attribute(k, v)).collect())
+}
+
+pub(crate) struct SpanData {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent: Option<String>,
+    pub name: String,
+    pub kind: u8,
+    pub start: u128,
+    pub attributes: Map<String, Value>,
+    pub sampled: bool,
+    pub error: bool,
+    pub trace: Option<crate::scope::Trace>,
+}
+
+impl SpanData {
+    #[cfg(feature = "tracing")]
+    pub(crate) fn child(&self, name: String, kind: u8) -> SpanData {
+        SpanData {
+            trace_id: self.trace_id.clone(),
+            span_id: util::hex_id(8),
+            parent: Some(self.span_id.clone()),
+            name,
+            kind,
+            start: util::now_nanos(),
+            attributes: Map::new(),
+            sampled: self.sampled,
+            error: false,
+            trace: self.trace.clone(),
+        }
+    }
+
+    pub(crate) fn to_otlp(&self, end: u128) -> Value {
+        let mut span = json!({
+            "traceId": self.trace_id,
+            "spanId": self.span_id,
+            "name": self.name,
+            "kind": self.kind,
+            "startTimeUnixNano": self.start.to_string(),
+            "endTimeUnixNano": end.max(self.start).to_string(),
+            "attributes": attributes(&self.attributes),
+            "status": { "code": if self.error { 2 } else { 0 } },
+        });
+        if let Some(parent) = &self.parent {
+            span["parentSpanId"] = json!(parent);
+        }
+        span
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers() {
+        let tp = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01").unwrap();
+        assert_eq!(tp, ("4bf92f3577b34da6a3ce929d0e0e4736".into(), "00f067aa0ba902b7".into(), true));
+        assert!(parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01").is_none());
+        assert_eq!(parse_baggage("other=1, tasalio.device_id=d%207;p=1"), (Some("d 7".into()), None));
+        assert_eq!(parse_cookies("a=b; tsl_ses=s-9.1.2"), (None, Some("s-9".into())));
+        assert_eq!(host_of("https://user@api.internal:8443/x?y"), "api.internal");
+    }
+}
