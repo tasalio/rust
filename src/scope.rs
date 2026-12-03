@@ -3,7 +3,7 @@
 //! on one: tokio, actix's runtime, or plain threads.
 
 use crate::Client;
-use serde_json::{Map, Value};
+use crate::{Map, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;

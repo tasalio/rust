@@ -2,18 +2,14 @@
 //! asserting only on what is sent. Capabilities and skips come from `tasalio-spec.json`.
 
 use axum::body::Body;
-use flate2::read::GzDecoder;
-use serde::ser::{Error as _, Serialize, Serializer};
-use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
-use std::io::Read;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tasalio::{CallOptions, CheckIn, Client, HttpRequest, HttpResponse, Level, Options};
+use tasalio::{CallOptions, CheckIn, Client, HttpRequest, HttpResponse, Level, Map, Options, ToJson, Value, json};
 use tracing_subscriber::layer::SubscriberExt;
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -78,14 +74,8 @@ fn transport(wire: Arc<Wire>) -> tasalio::Transport {
                 None => respond(404, &json!({"error": "not_found"}), &Value::Null),
             };
         }
-        let mut raw = req.body.clone();
-        if req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip") {
-            let mut out = Vec::new();
-            GzDecoder::new(&req.body[..]).read_to_end(&mut out).unwrap();
-            raw = out;
-        }
-        let body =
-            serde_json::from_slice(&raw).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&raw).into_owned()));
+        let raw = String::from_utf8_lossy(&req.body).into_owned();
+        let body = raw.parse().unwrap_or(Value::String(raw));
         wire.requests.lock().unwrap().push((path.clone(), query, body.clone()));
         let mut script = wire.script.lock().unwrap();
         if let Some(i) = script.iter().position(|r| r["endpoint"].as_str().is_none_or(|e| e == path)) {
@@ -111,7 +101,7 @@ fn transport(wire: Arc<Wire>) -> tasalio::Transport {
     })
 }
 
-/// Arguments that serialise the hostile way: a serialiser that fails, values JSON has no form for.
+/// Arguments that convert the hostile way: an accessor that fails, values JSON has no form for.
 #[derive(Clone)]
 enum Data {
     Plain(Value),
@@ -120,13 +110,13 @@ enum Data {
     NoJson,
 }
 
-impl Serialize for Data {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+impl ToJson for Data {
+    fn to_json(&self) -> Value {
         match self {
-            Data::Plain(v) => v.serialize(s),
-            Data::Map(entries) => s.collect_map(entries.iter().map(|(k, v)| (k, v))),
-            Data::Throwing => Err(S::Error::custom("this accessor throws")),
-            Data::NoJson => (f64::NAN, f64::INFINITY, f64::NEG_INFINITY).serialize(s),
+            Data::Plain(v) => v.clone(),
+            Data::Map(entries) => entries.iter().map(|(k, v)| (k.as_str(), v.to_json())).collect(),
+            Data::Throwing => Value::Null,
+            Data::NoJson => json!([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
         }
     }
 }
@@ -201,7 +191,7 @@ fn call_options(v: &Value) -> CallOptions {
         user_id: v["userId"].as_str().map(str::to_owned),
         device_id: v["deviceId"].as_str().map(str::to_owned),
         handled: v["handled"].as_bool(),
-        context: v.get("context").cloned().map(|c| serde_json::to_value(data(&c)).unwrap_or(Value::Null)),
+        context: v.get("context").map(|c| data(c).to_json()),
         ..CallOptions::default()
     }
 }
@@ -229,8 +219,8 @@ struct Outcome {
     thrown: Option<String>,
 }
 
-fn ret(v: impl Into<Value>) -> Result<Outcome, String> {
-    Ok(Outcome { ret: v.into(), thrown: None })
+fn ret(v: impl ToJson) -> Result<Outcome, String> {
+    Ok(Outcome { ret: v.into_json(), thrown: None })
 }
 
 fn from_flow(flow: Flow) -> Outcome {
@@ -308,11 +298,11 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
                 let call = call_options(&arg(1));
                 return ret(client
                     .capture_message_with(&text(&arg(0)), Level::Error, &call)
-                    .map_or(Value::Null, Value::from));
+                    .map_or(Value::Null, |id| json!(id)));
             }
             "captureException" => {
                 let call = call_options(&arg(1));
-                return ret(client.capture_error_with(&error_arg(&arg(0)), &call).map_or(Value::Null, Value::from));
+                return ret(client.capture_error_with(&error_arg(&arg(0)), &call).map_or(Value::Null, |id| json!(id)));
             }
             "setUser" => {
                 let id = arg(0).get("id").cloned().unwrap_or(arg(0));
@@ -393,7 +383,7 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
             }
             "checkIn" => {
                 let status = match arg(1) {
-                    Value::Number(n) => CheckIn::Exit(n.as_u64().unwrap_or(1) as u8),
+                    Value::Int(n) => CheckIn::Exit(n as u8),
                     s if s == "start" => CheckIn::Start,
                     s if s == "fail" => CheckIn::Fail,
                     _ => CheckIn::Ok,
@@ -507,7 +497,7 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
         if !case["config"].is_null() || !case["configStatus"].is_null() {
             *wire.config.lock().unwrap() = Some((
                 case["configStatus"].as_u64().unwrap_or(200) as u16,
-                serde_json::from_str(&case["config"].to_string().replace("\"$lib\"", "\"tasalio-rust\"")).unwrap(),
+                case["config"].to_string().replace("\"$lib\"", "\"tasalio-rust\"").parse().unwrap(),
             ));
         }
     }
@@ -676,7 +666,7 @@ fn matches(want: &Value, got: Option<&Value>) -> bool {
         Value::Array(w) => {
             got.and_then(Value::as_array).is_some_and(|g| w.iter().enumerate().all(|(i, v)| matches(v, g.get(i))))
         }
-        Value::Number(n) => got.and_then(Value::as_f64) == n.as_f64(),
+        Value::Int(_) | Value::Float(_) => got.and_then(Value::as_f64) == want.as_f64(),
         other => got == Some(other),
     }
 }
@@ -720,7 +710,7 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
         });
         let Some(found) = found else { return Err(format!("not sent: {entry}\n  sent: {}", Value::Array(candidates))) };
         for (f, l) in entry["capture"].as_object().into_iter().flatten() {
-            labels.insert(l.as_str().unwrap().to_owned(), found[f].clone());
+            labels.insert(l.as_str().unwrap().to_owned(), found[f.as_str()].clone());
         }
     }
     for entry in expect["notSent"].as_array().into_iter().flatten() {
@@ -752,8 +742,10 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
         }
     }
     for (message, want) in expect["errorCount"].as_object().into_iter().flatten() {
-        let count =
-            items(default, "/v1/errors", "item").iter().filter(|e| e["exceptions"][0]["value"] == *message).count();
+        let count = items(default, "/v1/errors", "item")
+            .iter()
+            .filter(|e| e["exceptions"][0]["value"] == message.as_str())
+            .count();
         if count as u64 != want.as_u64().unwrap() {
             return Err(format!("{count} errors {message:?}, want {want}"));
         }
@@ -805,7 +797,7 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
     for want in expect["hostRequests"].as_array().into_iter().flatten() {
         let host = default.host.lock().unwrap();
         let found = host.iter().any(|(url, headers)| {
-            want["url"] == *url
+            want["url"] == url.as_str()
                 && want["headers"].as_object().into_iter().flatten().all(|(name, pattern)| {
                     let got = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| json!(v));
                     matches(pattern, got.as_ref())
@@ -820,15 +812,14 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
 
 #[test]
 fn fixtures() {
-    let manifest: Value = serde_json::from_str(include_str!("../tasalio-spec.json")).unwrap();
+    let manifest: Value = include_str!("../tasalio-spec.json").parse().unwrap();
     let capabilities: Vec<&str> =
         manifest["capabilities"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
     let skipped = manifest["skipped"].as_object().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (mut passed, mut failed, mut seen) = (0, Vec::new(), Vec::new());
     for file in ["scenarios", "otlp", "heartbeats", "config", "hostile"] {
-        let fixture: Value =
-            serde_json::from_str(&std::fs::read_to_string(format!("spec/fixtures/{file}.json")).unwrap()).unwrap();
+        let fixture: Value = std::fs::read_to_string(format!("spec/fixtures/{file}.json")).unwrap().parse().unwrap();
         let cases = fixture.get("scenarios").or(fixture.get("cases")).unwrap().as_array().unwrap();
         for case in cases {
             let name = case["name"].as_str().unwrap();
@@ -854,7 +845,7 @@ fn fixtures() {
             }
         }
     }
-    let stacks: Value = serde_json::from_str(&std::fs::read_to_string("spec/fixtures/stacks.json").unwrap()).unwrap();
+    let stacks: Value = std::fs::read_to_string("spec/fixtures/stacks.json").unwrap().parse().unwrap();
     seen.extend(stacks["cases"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()));
     for name in skipped.keys() {
         assert!(seen.contains(name), "skipped case {name:?} is not a fixture case");

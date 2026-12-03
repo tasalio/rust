@@ -71,7 +71,7 @@ fn main() {
         ..Default::default()
     });
 
-    tasalio.track("signed_up", serde_json::json!({ "plan": "pro" }));
+    tasalio.track("signed_up", tasalio::json!({ "plan": "pro" }));
     if let Err(err) = "x".parse::<u32>() {
         tasalio.capture_error(&err);
     }
@@ -88,17 +88,34 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 
 | Feature | What it adds |
 |---|---|
-| `rustls` (default) | TLS for the built-in sender |
+| `reqwest` (default) | Sends with your app's reqwest, its blocking client on the SDK's own thread |
+| `hyper` | `hyper::transport(client)`: sends with your app's hyper client and connector, on your Tokio runtime |
 | `axum`, `tower` | `tower::TasalioLayer`: a scope, a SERVER span and error capture per request; axum's matched route |
 | `actix` | `actix::Tasalio` middleware, the same for actix-web |
 | `tracing` | `tracing::layer(&client)`: events become OTLP logs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
-| `reqwest` | `reqwest::TasalioMiddleware` for `reqwest-middleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
+| `reqwest-middleware` | `reqwest::TasalioMiddleware` for `reqwest-middleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
 
-Without features the crate needs only `serde_json`, `flate2` and `ureq`, and no async runtime: a
-background thread sends batches. We chose ureq because it is blocking (no runtime to start or share
-with the app), small, uses rustls instead of the system's OpenSSL, and lets us turn off redirects,
-which the ingest protocol forbids following.
+The crate sends through the HTTP client your app already has, so TLS is your app's choice too.
+Pick one:
+
+- **reqwest** (the default). It uses the reqwest your app depends on, with that reqwest's TLS. An app
+  without reqwest adds `reqwest = "0.13"`, whose default features bring TLS. The SDK's background
+  thread sends batches with reqwest's blocking client, so it needs no runtime of yours.
+- **hyper**, for apps on bare hyper. Turn off default features and hand the SDK a client built on your
+  connector, inside your Tokio runtime:
+
+  ```rust,ignore
+  let http = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https_connector);
+  let _tasalio = tasalio::init(tasalio::Options { transport: Some(tasalio::hyper::transport(http)), ..Default::default() });
+  ```
+
+  On a current-thread runtime, the SDK's sends only progress while the runtime is running.
+- Neither: set `Options::transport` to your own function from `HttpRequest` to `HttpResponse`.
+
+The crate depends on nothing else besides the integrations you turn on. Values are built with
+`tasalio::json!`; every method that takes properties accepts anything that is `tasalio::ToJson`
+(`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
 
 ## Axum
 
@@ -156,8 +173,8 @@ trace for one unit of work, such as a queue message.
 
 ```rust,no_run
 let tasalio = tasalio::client();
-tasalio.identify("42", serde_json::json!({ "plan": "pro" }), serde_json::json!({ "first_seen": "2026-12-03" }));
-tasalio.track("invoice_paid", serde_json::json!({ "amount": 120 }));
+tasalio.identify("42", tasalio::json!({ "plan": "pro" }), tasalio::json!({ "first_seen": "2026-12-03" }));
+tasalio.track("invoice_paid", tasalio::json!({ "amount": 120 }));
 tasalio.set_tag("region", "eu");
 tasalio.reset(); // on logout: forgets the user, keeps the device
 ```
@@ -214,7 +231,7 @@ what the code leaves out. Code wins over the environment.
 | `trace_propagation_targets` | none | Hosts that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
 | `tags` | | Tags on every record |
 | `logger` | `tracing` with target `tasalio`, else stderr | Where the SDK's own warnings go |
-| `transport` | ureq | Your own HTTP sender |
+| `transport` | reqwest | Your own HTTP sender, or `hyper::transport(client)` |
 
 ## File and line in release builds
 

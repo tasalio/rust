@@ -1,11 +1,9 @@
 //! The background sender: four queues, one thread, and the response table of spec section 15.
 
+use crate::Value;
 use crate::options::{Diag, Level, Transport};
 use crate::util;
-use flate2::{Compression, write::GzEncoder};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Write;
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -35,40 +33,43 @@ impl HttpResponse {
     }
 }
 
-pub(crate) fn ureq_transport() -> Transport {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    Arc::new(move |req: HttpRequest| {
-        let result = if req.method == "GET" {
-            let mut b = agent.get(&req.url);
-            for (k, v) in &req.headers {
-                b = b.header(*k, v);
-            }
-            b.config().timeout_global(Some(req.timeout)).build().call()
-        } else {
-            let mut b = agent.post(&req.url);
-            for (k, v) in &req.headers {
-                b = b.header(*k, v);
-            }
-            b.config().timeout_global(Some(req.timeout)).build().send(&req.body[..])
-        };
-        match result {
-            Ok(mut resp) => HttpResponse {
-                status: resp.status().as_u16(),
-                headers: resp
-                    .headers()
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-                    .collect(),
-                body: resp.body_mut().with_config().limit(1 << 20).read_to_vec().unwrap_or_default(),
-            },
-            Err(_) => HttpResponse::default(),
+/// `tasalio-rust/<version>`, on every request this crate makes.
+pub(crate) const USER_AGENT: &str = concat!("tasalio-rust/", env!("CARGO_PKG_VERSION"));
+
+/// Sends with reqwest's blocking client, built on the sender thread at the first request.
+#[cfg(feature = "reqwest")]
+pub(crate) fn default_transport() -> Option<Transport> {
+    use std::io::Read;
+    let client = std::sync::OnceLock::new();
+    Some(Arc::new(move |req: HttpRequest| {
+        let client = client.get_or_init(|| {
+            ::reqwest::blocking::Client::builder()
+                .redirect(::reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| ::reqwest::blocking::Client::new())
+        });
+        let mut builder = if req.method == "GET" { client.get(&req.url) } else { client.post(&req.url).body(req.body) };
+        for (k, v) in &req.headers {
+            builder = builder.header(*k, v);
         }
-    })
+        let Ok(resp) = builder.timeout(req.timeout).send() else { return HttpResponse::default() };
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let mut body = Vec::new();
+        if resp.take(1 << 20).read_to_end(&mut body).is_err() {
+            return HttpResponse::default();
+        }
+        HttpResponse { status, headers, body }
+    }))
+}
+
+#[cfg(not(feature = "reqwest"))]
+pub(crate) fn default_transport() -> Option<Transport> {
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,7 +139,6 @@ struct State {
     stopped: bool,
     closing: bool,
     exited: bool,
-    no_gzip: bool,
 }
 
 impl State {
@@ -395,7 +395,7 @@ impl Shared {
         }
         drop(st);
         let (body, taken) = self.body(BATCH, &[]);
-        if (200..300).contains(&self.post(BATCH, body, false).status) {
+        if (200..300).contains(&self.post(BATCH, body).status) {
             self.commit(&taken);
         }
     }
@@ -451,7 +451,7 @@ impl Shared {
             let discarded: Vec<Value> = taken
                 .iter()
                 .map(|((reason, category), quantity)| {
-                    serde_json::json!({"reason": reason, "category": category, "quantity": quantity})
+                    crate::json!({"reason": reason, "category": category, "quantity": quantity})
                 })
                 .collect();
             format!(r#","client_report":{{"discarded":{}}}"#, Value::Array(discarded))
@@ -466,29 +466,18 @@ impl Shared {
         (format!(r#"{{{items},"context":{}{report}}}"#, self.cfg.context), taken)
     }
 
-    fn post(&self, endpoint: usize, body: String, gzip: bool) -> HttpResponse {
-        let mut headers =
-            vec![("Content-Type", "application/json".to_owned()), ("X-Tasalio-Key", self.cfg.key.clone())];
-        let mut bytes = body.into_bytes();
-        if gzip && bytes.len() > 1024 {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-            if encoder.write_all(&bytes).is_ok() {
-                if let Ok(zipped) = encoder.finish() {
-                    bytes = zipped;
-                    headers.push(("Content-Encoding", "gzip".to_owned()));
-                }
-            }
-        }
+    fn post(&self, endpoint: usize, body: String) -> HttpResponse {
         self.call(HttpRequest {
             method: "POST",
             url: format!("{}{}", self.cfg.host, PATHS[endpoint]),
-            headers,
-            body: bytes,
+            headers: vec![("Content-Type", "application/json".to_owned()), ("X-Tasalio-Key", self.cfg.key.clone())],
+            body: body.into_bytes(),
             timeout: self.cfg.timeout,
         })
     }
 
-    fn call(&self, request: HttpRequest) -> HttpResponse {
+    fn call(&self, mut request: HttpRequest) -> HttpResponse {
+        request.headers.push(("User-Agent", USER_AGENT.to_owned()));
         let transport = &self.cfg.transport;
         let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| transport(request)));
         let response = response.unwrap_or_else(|_| {
@@ -502,11 +491,10 @@ impl Shared {
     fn send_chunk(&self, endpoint: usize, chunk: &[(u64, Kind, String)]) -> Outcome {
         let seqs: Vec<u64> = chunk.iter().map(|c| c.0).collect();
         let (body, taken) = self.body(endpoint, chunk);
-        let mut gzip = !self.lock().no_gzip;
         let mut inline_retries = 0;
         let diag = &self.cfg.diag;
         loop {
-            let response = self.post(endpoint, body.clone(), gzip);
+            let response = self.post(endpoint, body.clone());
             let decision = decide(endpoint, &response);
             let status = response.status;
             let mut st = self.lock();
@@ -544,22 +532,6 @@ impl Shared {
                     };
                     diag.log(Level::Error, "shutdown", &message);
                     return Outcome::Stop;
-                }
-                Decision::Degrade if !gzip => {
-                    st.discard(endpoint, &seqs, "invalid");
-                    drop(st);
-                    diag.log(Level::Warn, "refused", "the server could not read an uncompressed request; dropped");
-                    return Outcome::Done;
-                }
-                Decision::Degrade => {
-                    st.no_gzip = true;
-                    gzip = false;
-                    drop(st);
-                    diag.log(
-                        Level::Warn,
-                        "gzip",
-                        "the server could not inflate a compressed request; compression is off",
-                    );
                 }
                 Decision::Split => return Outcome::Split,
                 Decision::Hold { wait, categories, billing } => {
@@ -636,8 +608,8 @@ impl Shared {
             body: Vec::new(),
             timeout: self.cfg.timeout,
         });
-        match serde_json::from_slice::<Value>(&response.body) {
-            Ok(config) if response.status == 200 && config.is_object() => {
+        match Value::parse(&response.body) {
+            Some(config) if response.status == 200 && config.is_object() => {
                 *self.remote.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
             }
             _ => self.cfg.diag.debug(&format!("remote config unavailable ({}); local options apply", response.status)),
@@ -657,8 +629,6 @@ enum Decision {
     Accept(Value),
     /// A permanent refusal: dropped, counted `invalid`.
     Refuse(String),
-    /// Our gzip could not be inflated: retry once uncompressed.
-    Degrade,
     Split,
     /// A 3xx (`redirect`) or a refused key: stop sending.
     Shutdown(String),
@@ -673,7 +643,7 @@ enum Decision {
 
 /// What a response means (`fixtures/responses.json`; OTLP follows OTLP/HTTP, spec 15.3).
 fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
-    let json: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    let json = Value::parse(&response.body).unwrap_or_default();
     let code = json["error"].as_str().or(json["message"].as_str()).unwrap_or("").to_owned();
     let otlp = endpoint >= LOGS;
     match response.status {
@@ -681,7 +651,6 @@ fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
         300..=399 => Decision::Shutdown("redirect".into()),
         401 => Decision::Shutdown(code),
         403 if !otlp => Decision::Shutdown(code),
-        400 if !otlp && code.to_lowercase().contains("gzip") => Decision::Degrade,
         413 => Decision::Split,
         429 if !otlp => {
             let billing = code == "monthly_cap_exceeded" || code == "monthly_error_cap_exceeded";
@@ -762,7 +731,7 @@ mod tests {
 
     #[test]
     fn responses_fixture() {
-        let fixture: Value = serde_json::from_str(include_str!("../spec/fixtures/responses.json")).unwrap();
+        let fixture: Value = include_str!("../spec/fixtures/responses.json").parse().unwrap();
         for case in fixture["cases"].as_array().unwrap() {
             let endpoint =
                 PATHS.iter().position(|p| case["endpoint"].as_str().unwrap_or("/v1/batch") == *p).unwrap_or(BATCH);
@@ -797,20 +766,69 @@ mod tests {
                 }
             };
             let ok = match (case["action"].as_str().unwrap(), &decision) {
-                ("drop", Decision::Accept(_) | Decision::Refuse(_)) => true,
-                ("degrade", Decision::Degrade) | ("split", Decision::Split) | ("shutdown", Decision::Shutdown(_)) => {
-                    true
-                }
+                ("drop" | "degrade", Decision::Accept(_) | Decision::Refuse(_)) => true,
+                ("split", Decision::Split) | ("shutdown", Decision::Shutdown(_)) => true,
                 ("retry", Decision::Retry(w)) => wait(*w),
                 ("hold", Decision::Hold { wait: w, categories, billing }) => {
                     wait(*w)
-                        && serde_json::json!(categories) == case["categories"]
+                        && crate::json!(categories) == case["categories"]
                         && *billing == case["billing"].as_bool().unwrap_or(false)
                 }
                 _ => false,
             };
             assert!(ok, "{name}: {decision:?}");
         }
+    }
+
+    /// Answers one request with a 202 and returns the request as text.
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    fn serve_once() -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/batch", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0; 4096];
+            while !String::from_utf8_lossy(&got).contains("\r\n\r\n{}") {
+                let n = stream.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 202 Accepted\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").unwrap();
+            String::from_utf8(got).unwrap()
+        });
+        (url, handle)
+    }
+
+    #[cfg(any(feature = "reqwest", feature = "hyper"))]
+    fn request(url: String) -> HttpRequest {
+        let headers = vec![("Content-Type", "application/json".to_owned()), ("User-Agent", USER_AGENT.to_owned())];
+        HttpRequest { method: "POST", url, headers, body: b"{}".to_vec(), timeout: Duration::from_secs(5) }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn reqwest_sends() {
+        let (url, server) = serve_once();
+        let response = default_transport().unwrap()(request(url));
+        assert_eq!((response.status, response.body), (202, b"{}".to_vec()));
+        assert!(server.join().unwrap().to_lowercase().contains("user-agent: tasalio-rust/"));
+    }
+
+    #[cfg(feature = "hyper")]
+    #[test]
+    fn hyper_sends() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let transport = runtime.block_on(async {
+            let connector = hyper_util::client::legacy::connect::HttpConnector::new();
+            crate::hyper::transport(
+                hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector),
+            )
+        });
+        let (url, server) = serve_once();
+        let response = transport(request(url));
+        assert_eq!((response.status, response.body), (202, b"{}".to_vec()));
+        assert!(server.join().unwrap().to_lowercase().contains("user-agent: tasalio-rust/"));
     }
 
     #[test]

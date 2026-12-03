@@ -1,5 +1,5 @@
+use crate::Value;
 use crate::transport::{HttpRequest, HttpResponse};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;

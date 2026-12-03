@@ -4,8 +4,7 @@ use crate::scope::{self, Entry, Scope, ScopeFuture, Trace};
 use crate::trace::{self, SpanData};
 use crate::transport::{self, HttpRequest, Kind, Sender, Shared};
 use crate::util::{self, valid_id};
-use serde::Serialize;
-use serde_json::{Map, Value, json};
+use crate::{Map, ToJson, Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 use std::future::Future;
@@ -83,10 +82,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn to_value(value: impl Serialize) -> Value {
-    serde_json::to_value(value).unwrap_or(Value::Null)
-}
-
 /// Runs a `before*` hook. A hook that panics or returns something that is not a record drops only that record.
 fn hook(diag: &Diag, hook: &Option<crate::Hook>, record: Value) -> Option<Value> {
     let Some(hook) = hook else { return Some(record) };
@@ -117,12 +112,13 @@ impl Client {
             diag.log(Level::Warn, "options", warning);
         }
         let otlp = !config.key.starts_with("tsl_pk_");
+        let sender = config.opts.transport.clone().or_else(transport::default_transport);
         let shared = if !config.enabled {
             None
         } else if config.key.is_empty() {
             diag.log(Level::Error, "no_key", "no key: set TASALIO_KEY or Options::key to the project's secret key (tsl_sk_...); nothing will be sent");
             None
-        } else {
+        } else if let Some(transport) = sender {
             if !otlp {
                 diag.log(Level::Warn, "public_key", "a public key (tsl_pk_...) sends errors and events only; logs and traces need the project's secret key (tsl_sk_...)");
             }
@@ -144,7 +140,7 @@ impl Client {
                 Sender {
                     host: config.host.clone(),
                     key: config.key.clone(),
-                    transport: opts.transport.clone().unwrap_or_else(transport::ureq_transport),
+                    transport,
                     timeout: Duration::from_millis(opts.request_timeout_ms),
                     flush_at: opts.flush_at.max(1),
                     interval: Duration::from_millis(opts.flush_interval_ms.max(10)),
@@ -155,6 +151,9 @@ impl Client {
                 },
                 true,
             ))
+        } else {
+            diag.log(Level::Error, "no_transport", "no HTTP client: turn on the reqwest feature, or set Options::transport (tasalio::hyper::transport with the hyper feature); nothing will be sent");
+            None
         };
         let root = Scope { tags: config.opts.tags.clone(), ..Scope::default() };
         Client {
@@ -413,11 +412,11 @@ impl Client {
     // ---- events and identity ----
 
     /// Sends an event. Names starting with `$` are reserved for the SDK.
-    pub fn track(&self, name: &str, properties: impl Serialize) {
+    pub fn track(&self, name: &str, properties: impl ToJson) {
         self.track_with(name, properties, &CallOptions::default());
     }
 
-    pub fn track_with(&self, name: &str, properties: impl Serialize, call: &CallOptions) {
+    pub fn track_with(&self, name: &str, properties: impl ToJson, call: &CallOptions) {
         let Some(shared) = self.live() else { return };
         if !self.on("events") {
             return;
@@ -445,7 +444,7 @@ impl Client {
         };
         let opts = self.opts();
         let mut payload = scope.registered.clone();
-        payload.extend(util::properties(to_value(properties), &opts.redacted_keys));
+        payload.extend(util::properties(properties.into_json(), &opts.redacted_keys));
         if let Some(route) = &scope.route {
             payload.insert("$route".into(), json!(route));
         }
@@ -470,11 +469,11 @@ impl Client {
     }
 
     /// Links the current device to `user_id`, makes it the scope's user, and sets traits.
-    pub fn identify(&self, user_id: &str, set: impl Serialize, set_once: impl Serialize) {
+    pub fn identify(&self, user_id: &str, set: impl ToJson, set_once: impl ToJson) {
         self.identify_with(user_id, set, set_once, &CallOptions::default());
     }
 
-    pub fn identify_with(&self, user_id: &str, set: impl Serialize, set_once: impl Serialize, call: &CallOptions) {
+    pub fn identify_with(&self, user_id: &str, set: impl ToJson, set_once: impl ToJson, call: &CallOptions) {
         let Some(user) = valid_id(user_id) else {
             return self.invalid(Kind::Identify, &format!("identify: {user_id:?} is not a valid user id"));
         };
@@ -485,14 +484,14 @@ impl Client {
             scope.user_id = Some(user.clone());
             device.or_else(|| scope.device_id.clone())
         };
-        self.send_traits(user, device, to_value(set), to_value(set_once), Vec::new());
+        self.send_traits(user, device, set.into_json(), set_once.into_json(), Vec::new());
     }
 
     /// Changes the current user's traits.
-    pub fn set_traits(&self, set: impl Serialize, set_once: impl Serialize) {
+    pub fn set_traits(&self, set: impl ToJson, set_once: impl ToJson) {
         let scope = lock(&self.scope()).clone();
         match scope.user_id {
-            Some(user) => self.send_traits(user, scope.device_id, to_value(set), to_value(set_once), Vec::new()),
+            Some(user) => self.send_traits(user, scope.device_id, set.into_json(), set_once.into_json(), Vec::new()),
             None => self.invalid(Kind::Identify, "set_traits needs a user; call identify or set_user first"),
         }
     }
@@ -560,14 +559,14 @@ impl Client {
     }
 
     /// Error context under `name`. Never added to events.
-    pub fn set_context(&self, name: &str, value: impl Serialize) {
-        let value = util::bounded(&to_value(value), util::MAX_DEPTH, util::MAX_STRING_BYTES, util::MAX_PROPERTIES);
+    pub fn set_context(&self, name: &str, value: impl ToJson) {
+        let value = util::bounded(&value.into_json(), util::MAX_DEPTH, util::MAX_STRING_BYTES, util::MAX_PROPERTIES);
         lock(&self.scope()).context.insert(name.to_owned(), value.unwrap_or(Value::Null));
     }
 
     /// Properties added to every event from this scope. Never added to errors.
-    pub fn register(&self, properties: impl Serialize) {
-        let props = util::properties(to_value(properties), &self.opts().redacted_keys);
+    pub fn register(&self, properties: impl ToJson) {
+        let props = util::properties(properties.into_json(), &self.opts().redacted_keys);
         lock(&self.scope()).registered.extend(props);
     }
 
@@ -576,9 +575,9 @@ impl Client {
     }
 
     /// Records a step for the next error: `{"category", "message", "level", "data"}`.
-    pub fn add_breadcrumb(&self, crumb: impl Serialize) {
-        let Some(Value::Object(mut crumb)) = util::bounded(&to_value(crumb), 3, 1024, 50) else { return };
-        crumb.entry("timestamp").or_insert_with(|| json!(util::iso8601(util::now_ms())));
+    pub fn add_breadcrumb(&self, crumb: impl ToJson) {
+        let Some(Value::Object(mut crumb)) = util::bounded(&crumb.into_json(), 3, 1024, 50) else { return };
+        crumb.entry("timestamp".into()).or_insert_with(|| json!(util::iso8601(util::now_ms())));
         let mut crumb = Value::Object(crumb);
         util::scrub(&mut crumb, &self.opts().redacted_keys);
         let Some(crumb) = hook(&self.inner.diag, &self.opts().before_breadcrumb, crumb) else { return };
@@ -855,8 +854,8 @@ impl Client {
     // ---- logs ----
 
     /// A log record with the current trace and identity.
-    pub fn log(&self, level: Level, message: &str, attributes: impl Serialize) {
-        let attributes = util::properties(to_value(attributes), &self.opts().redacted_keys);
+    pub fn log(&self, level: Level, message: &str, attributes: impl ToJson) {
+        let attributes = util::properties(attributes.into_json(), &self.opts().redacted_keys);
         let (trace_id, span_id) = self.trace_ids();
         self.log_record(level, message, attributes, trace_id, span_id);
     }
@@ -1111,7 +1110,7 @@ pub(crate) fn traits(
             } else {
                 match value {
                     Value::String(s) if s.len() > 255 => Some("value_too_large"),
-                    Value::String(_) | Value::Number(_) | Value::Bool(_) => None,
+                    Value::String(_) | Value::Int(_) | Value::Float(_) | Value::Bool(_) => None,
                     _ => Some("invalid_type"),
                 }
             };
@@ -1151,11 +1150,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_request_names_the_sdk() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let client = Client::new(Options {
+            key: Some("tsl_sk_test".into()),
+            host: Some("http://ingest.test".into()),
+            transport: Some(Arc::new(move |req: HttpRequest| {
+                let agent = req.headers.iter().find(|h| h.0 == "User-Agent").map(|h| h.1.clone());
+                lock(&log).push((req.url, agent));
+                transport::HttpResponse { status: 202, ..Default::default() }
+            })),
+            ..Options::default()
+        });
+        client.track("signed_up", ());
+        client.capture_message("boom", Level::Error);
+        client.log(Level::Info, "hello", ());
+        client.start_span("work", || ());
+        client.check_in("nightly", CheckIn::Ok, None);
+        assert!(client.flush(Some(Duration::from_secs(5))));
+        let seen = lock(&seen);
+        for path in ["/v1/config", "/v1/batch", "/v1/errors", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"] {
+            assert!(seen.iter().any(|(url, _)| url.ends_with(path)), "{path}");
+        }
+        let want = format!("tasalio-rust/{}", crate::VERSION);
+        assert!(seen.iter().all(|(_, agent)| agent.as_deref() == Some(want.as_str())), "{seen:?}");
+    }
+
+    #[test]
     fn traits_fixture() {
-        let cases: Value = serde_json::from_str(include_str!("../spec/fixtures/traits.json")).unwrap();
+        let cases: Value = include_str!("../spec/fixtures/traits.json").parse().unwrap();
         let expand = |v: &Value| -> Value {
             let text = v.to_string().replace("<<256 x>>", &"x".repeat(256)).replace("<<255 x>>", &"x".repeat(255));
-            serde_json::from_str(&text.replace("<<255 x quoted>>", &format!("\\\"{}\\\"", "x".repeat(255)))).unwrap()
+            text.replace("<<255 x quoted>>", &format!("\\\"{}\\\"", "x".repeat(255))).parse().unwrap()
         };
         for case in cases["cases"].as_array().unwrap() {
             let input = &expand(&case["in"]);
@@ -1182,7 +1209,7 @@ mod tests {
 
     #[test]
     fn sampling_fixture() {
-        let cases: Value = serde_json::from_str(include_str!("../spec/fixtures/sampling.json")).unwrap();
+        let cases: Value = include_str!("../spec/fixtures/sampling.json").parse().unwrap();
         for case in cases["cases"].as_array().unwrap() {
             let unit = case["unit"].as_str().unwrap();
             assert!((util::sample_hash(unit) - case["hash"].as_f64().unwrap()).abs() < 1e-12, "{unit}");

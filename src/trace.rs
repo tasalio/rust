@@ -1,7 +1,7 @@
 //! The small tracer: W3C headers in and out, spans and log records as OTLP/JSON.
 
 use crate::util;
-use serde_json::{Map, Value, json};
+use crate::{Map, Value, json};
 
 pub(crate) const SERVER: u8 = 2;
 pub(crate) const CLIENT: u8 = 3;
@@ -69,8 +69,8 @@ pub(crate) fn attribute(key: &str, value: &Value) -> Value {
     let value = match value {
         Value::String(s) => json!({ "stringValue": s }),
         Value::Bool(b) => json!({ "boolValue": b }),
-        Value::Number(n) if n.is_i64() || n.is_u64() => json!({ "intValue": n.to_string() }),
-        Value::Number(n) => json!({ "doubleValue": n.as_f64() }),
+        Value::Int(n) => json!({ "intValue": n.to_string() }),
+        Value::Float(n) => json!({ "doubleValue": n }),
         Value::Null => json!({ "stringValue": "" }),
         other => json!({ "stringValue": other.to_string() }),
     };

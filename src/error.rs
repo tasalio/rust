@@ -1,7 +1,7 @@
 //! Exceptions from Rust errors and panics: the `source()` chain thrown-first, frames crash-last.
 
 use crate::util::truncate;
-use serde_json::{Value, json};
+use crate::{Value, json};
 use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::error::Error;
@@ -187,8 +187,8 @@ fn add_source(frame: &mut Value, file: &str, line: u64, files: &mut HashMap<Stri
     let index = (line as usize).wrapping_sub(1);
     let Some(current) = lines.get(index) else { return };
     frame["context_line"] = json!(current);
-    frame["pre_context"] = json!(lines[index.saturating_sub(5)..index]);
-    frame["post_context"] = json!(lines[index + 1..(index + 6).min(lines.len())]);
+    frame["pre_context"] = json!(&lines[index.saturating_sub(5)..index]);
+    frame["post_context"] = json!(&lines[index + 1..(index + 6).min(lines.len())]);
 }
 
 /// The panic message, whatever was passed to `panic!`.

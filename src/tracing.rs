@@ -10,9 +10,9 @@
 
 use crate::trace::{INTERNAL, SpanData};
 use crate::{CallOptions, Client, Level, error, util};
+use crate::{Map, Value, json};
 use ::tracing::field::{Field, Visit};
 use ::tracing::{Event, Subscriber, span};
-use serde_json::{Map, Value, json};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 

@@ -32,6 +32,6 @@
     "denyUrls holding a null does not reach the host's requests": "denyUrls is a browser option; Rust has none",
     "globals that cannot be patched": "The Rust SDK patches no globals; std::panic::set_hook cannot be frozen",
     "host functions behind the SDK's wrappers keep their behaviour": "fetch, XHR, console, history and error handlers are JavaScript globals; the Rust SDK wraps none of them",
-    "self_replicating as data, everywhere data is accepted": "A Serialize impl that returns a new copy of itself forever recurses inside serde before the SDK sees a value; Rust has no lazy toJSON hook the SDK could bound"
+    "self_replicating as data, everywhere data is accepted": "A ToJson impl that returns a new copy of itself forever recurses in the caller's code before the SDK sees a value; Rust has no lazy toJSON hook the SDK could bound"
   }
 }

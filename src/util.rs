@@ -1,4 +1,4 @@
-use serde_json::{Map, Value};
+use crate::{Map, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};

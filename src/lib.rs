@@ -3,6 +3,7 @@
 
 mod client;
 mod error;
+mod json;
 mod options;
 mod scope;
 mod trace;
@@ -11,7 +12,9 @@ mod util;
 
 #[cfg(feature = "actix")]
 pub mod actix;
-#[cfg(feature = "reqwest")]
+#[cfg(feature = "hyper")]
+pub mod hyper;
+#[cfg(feature = "reqwest-middleware")]
 pub mod reqwest;
 #[cfg(feature = "tower")]
 pub mod tower;
@@ -19,6 +22,7 @@ pub mod tower;
 pub mod tracing;
 
 pub use client::{CallOptions, CheckIn, Client, Outgoing};
+pub use json::{Map, ParseError, ToJson, Value};
 pub use options::{Hook, Level, Logger, Options, Transport};
 pub use scope::ScopeFuture;
 pub use transport::{HttpRequest, HttpResponse};
@@ -126,7 +130,7 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     let mut frames = error::frames(&std::backtrace::Backtrace::force_capture());
     if frames.is_empty() {
         if let Some(at) = info.location() {
-            frames.push(serde_json::json!({ "file": at.file(), "line": at.line(), "col": at.column().saturating_sub(1), "in_app": true }));
+            frames.push(crate::json!({ "file": at.file(), "line": at.line(), "col": at.column().saturating_sub(1), "in_app": true }));
         }
     }
     let mut clients: Vec<Client> = scope::current().into_iter().map(|e| e.client).collect();
