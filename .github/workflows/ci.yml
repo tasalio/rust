@@ -75,7 +75,9 @@ jobs:
         with:
           tool: cargo-semver-checks@0.52.0
       - name: Public API against what was there before this push (crates.io once published)
-        run: cargo semver-checks --all-features --baseline-rev "$BASE"
+        run: |
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD~1
+          cargo semver-checks --all-features --baseline-rev "$BASE"
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
 
