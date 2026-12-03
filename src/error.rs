@@ -241,6 +241,14 @@ mod tests {
         assert_eq!(frames[2]["in_app"], true);
     }
 
+    #[cfg(feature = "anyhow")]
+    #[test]
+    fn anyhow_messages_are_errors() {
+        let err = anyhow::anyhow!("boom").context("while saving");
+        let names: Vec<String> = exceptions(err.as_ref()).iter().map(|e| e["type"].to_string()).collect();
+        assert_eq!(names, [r#""Error""#, r#""Error""#]);
+    }
+
     #[test]
     fn in_app_include_and_exclude() {
         let text = "   0: vendored::call\n             at ./src/vendored.rs:1:1\n   1: tokio::spawn\n   2: app::main\n             at ./src/main.rs:2:1\n";
