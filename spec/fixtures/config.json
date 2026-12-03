@@ -1,0 +1,156 @@
+{
+  "$comment": "Remote config from GET /v1/config (SPEC section 22). The server turns things down, never up.",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "config": "`config` is the /v1/config body the runner serves before init; `configStatus` overrides its status. A runner waits for the config to load before the first step."
+  },
+  "scenarios": [
+    {
+      "name": "enabled false makes the SDK inert",
+      "capability": "config",
+      "config": {
+        "enabled": false
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 0,
+          "/v1/errors": 0
+        }
+      }
+    },
+    {
+      "name": "a product switched off on the server is not sent",
+      "capability": "config",
+      "config": {
+        "services": {
+          "events": false,
+          "errors": true
+        }
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 0,
+          "/v1/errors": 1
+        }
+      }
+    },
+    {
+      "name": "the server cannot raise a rate the code set",
+      "capability": "config",
+      "options": {
+        "eventSampleRate": 0
+      },
+      "config": {
+        "event_sample_rate": 1
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 0
+        },
+        "report": [
+          {
+            "reason": "sample_rate",
+            "category": "event",
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "min_sdk_version above this SDK makes it inert",
+      "capability": "config",
+      "config": {
+        "min_sdk_version": "999.0.0"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 0
+        },
+        "logged": [
+          "warn"
+        ]
+      }
+    },
+    {
+      "name": "a failed config fetch falls back to local options",
+      "capability": "config",
+      "configStatus": 500,
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 1
+        }
+      }
+    }
+  ]
+}

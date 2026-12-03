@@ -1,0 +1,280 @@
+{
+  "$comment": "Consent and cookieless counting in client SDKs (SPEC section 17). Asserted on the wire only.",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "options": "`options` are passed to init. `storage` in expect lists what persisted storage may hold after the steps: `empty` means nothing was written, cookies included. A runner reads storage through its own test double."
+  },
+  "scenarios": [
+    {
+      "name": "pending consent sends events without identity",
+      "capability": "consent",
+      "options": {
+        "consent": "pending"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "clicked"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "clicked",
+              "device_id": null,
+              "session_id": null
+            }
+          }
+        ],
+        "storage": "empty"
+      }
+    },
+    {
+      "name": "optIn starts identity from that moment",
+      "capability": "consent",
+      "options": {
+        "consent": "pending"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "before"
+          ]
+        },
+        {
+          "do": "optIn"
+        },
+        {
+          "do": "track",
+          "args": [
+            "after"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "before",
+              "device_id": null
+            }
+          },
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "after",
+              "device_id": "any"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "denied with cookielessMode never sends no events",
+      "capability": "consent",
+      "options": {
+        "consent": "denied",
+        "cookielessMode": "never"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "clicked"
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 0,
+          "/v1/errors": 0
+        },
+        "storage": "empty"
+      }
+    },
+    {
+      "name": "denied with on_reject counts cookieless and keeps errors anonymous",
+      "capability": "consent",
+      "options": {
+        "consent": "denied",
+        "cookielessMode": "on_reject"
+      },
+      "steps": [
+        {
+          "do": "identify",
+          "args": [
+            "alice"
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "clicked"
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "clicked",
+              "device_id": null,
+              "user_id": null
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "device_id": null,
+              "user_id": null
+            }
+          }
+        ],
+        "storage": "empty"
+      }
+    },
+    {
+      "name": "reset keeps the consent decision",
+      "capability": "consent",
+      "options": {
+        "consent": "pending"
+      },
+      "steps": [
+        {
+          "do": "optOut"
+        },
+        {
+          "do": "reset"
+        },
+        {
+          "do": "track",
+          "args": [
+            "after reset"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "after reset",
+              "device_id": null
+            }
+          }
+        ],
+        "storage": "empty"
+      }
+    },
+    {
+      "name": "cookielessMode always never stores anything, even after optIn",
+      "capability": "consent",
+      "options": {
+        "cookielessMode": "always"
+      },
+      "steps": [
+        {
+          "do": "optIn"
+        },
+        {
+          "do": "track",
+          "args": [
+            "clicked"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "clicked",
+              "device_id": null
+            }
+          }
+        ],
+        "storage": "empty"
+      }
+    },
+    {
+      "name": "granted consent writes the fixed identity cookies",
+      "capability": "consent",
+      "options": {
+        "consent": "granted",
+        "persistence": "cookie"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "clicked"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "clicked"
+            },
+            "capture": {
+              "device_id": "device"
+            }
+          }
+        ],
+        "cookies": {
+          "tsl_did": {
+            "equals": "device"
+          },
+          "tsl_ses": {
+            "pattern": "^[^.]+\\.[0-9]+\\.[0-9]+$"
+          }
+        }
+      }
+    }
+  ]
+}

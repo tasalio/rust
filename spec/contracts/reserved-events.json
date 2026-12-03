@@ -1,0 +1,10 @@
+{
+    "$comment": "GENERATED. Event names the SDKs send automatically. A caller may not send them by hand, and the server treats them as page events.",
+    "page": [
+        "$pageview",
+        "$engagement",
+        "$pageleave",
+        "$web_vital",
+        "$autocapture"
+    ]
+}

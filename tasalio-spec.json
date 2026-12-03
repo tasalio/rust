@@ -1,0 +1,37 @@
+{
+  "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
+  "spec": "1.0.0",
+  "lib": "tasalio-rust",
+  "runtimes": [
+    "server"
+  ],
+  "capabilities": [
+    "common",
+    "server",
+    "otlp",
+    "heartbeats",
+    "config"
+  ],
+  "skipped": {
+    "V8 / Chrome": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "V8 with async and constructor frames": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "Firefox / Gecko": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "Safari / WebKit keeps its special frame names": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "node_modules is not the customer's code": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "extension frames are not in-app": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "native and anonymous frames carry no location and are dropped": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "an empty stack yields no frames rather than a fabricated one": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "a header line alone is not a frame": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "Node with async frames, a file URL and the async separator": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "a webpack (error: …) wrapper is unwrapped": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "a recursion is collapsed to one copy of its cycle": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "the same arguments on a scope the client handed out": "The Rust client hands out no scope object; every scope method lives on Client and the other hostile cases cover it",
+    "a promise handed to the SDK that rejects, already handled by the caller": "No addPendingWork in Rust: the SDK never takes the app's futures, and a process flushes on Guard drop or close()",
+    "options that are not options": "Options is a typed struct; Rust cannot pass null or a non-object to Client::new",
+    "propagateIdentity holding a null does not reach the host's requests": "propagateIdentity is a browser option; Rust has none",
+    "denyUrls holding a null does not reach the host's requests": "denyUrls is a browser option; Rust has none",
+    "globals that cannot be patched": "The Rust SDK patches no globals; std::panic::set_hook cannot be frozen",
+    "host functions behind the SDK's wrappers keep their behaviour": "fetch, XHR, console, history and error handlers are JavaScript globals; the Rust SDK wraps none of them",
+    "self_replicating as data, everywhere data is accepted": "A Serialize impl that returns a new copy of itself forever recurses inside serde before the SDK sees a value; Rust has no lazy toJSON hook the SDK could bound"
+  }
+}

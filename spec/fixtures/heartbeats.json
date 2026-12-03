@@ -1,0 +1,150 @@
+{
+  "$comment": "checkIn and withHeartbeat in backend SDKs (SPEC section 11).",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "items": "Requests to /v1/check-ins are matched as `checkIn: {token, signal, rid, body}`; `signal` is empty for a finish, else `start`, `fail` or the exit code."
+  },
+  "scenarios": [
+    {
+      "name": "withHeartbeat sends start then ok with one run id, and returns the value",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "tok1"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ],
+          "returns": "done"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "token": "tok1",
+              "signal": "start"
+            },
+            "capture": {
+              "rid": "run"
+            }
+          },
+          {
+            "checkIn": {
+              "token": "tok1",
+              "signal": ""
+            },
+            "same": {
+              "rid": "run"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "withHeartbeat sends fail with the message and throws on",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "tok1"
+          ],
+          "steps": [
+            {
+              "do": "throw",
+              "args": [
+                "sync broke"
+              ]
+            }
+          ],
+          "throws": "sync broke"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "token": "tok1",
+              "signal": "start"
+            }
+          },
+          {
+            "checkIn": {
+              "token": "tok1",
+              "signal": "fail",
+              "body": {
+                "contains": "sync broke"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "checkIn with an exit code",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "tok1",
+            3
+          ]
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "token": "tok1",
+              "signal": "3"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a failing ping never breaks the job",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "status": 503
+        },
+        {
+          "status": 404
+        }
+      ],
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "tok1"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                7
+              ]
+            }
+          ],
+          "returns": 7
+        }
+      ],
+      "expect": {
+        "logged": [
+          "warn"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,560 @@
+{
+  "$comment": "Logs and spans sent as OTLP/JSON (SPEC sections 9 and 10), by backend SDKs.",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "items": "For /v1/logs an `item` is one log record and for /v1/traces one span, with `resource` and `attributes` flattened to plain {key: value} maps and ids as lowercase hex. `resource` is the resource of the record's batch.",
+    "steps": "`logger.<level>` calls the SDK's built-in logger, or the language logger the SDK hooks. `startSpan` takes nested `steps`. `request` runs nested steps inside a framework request with the given method, route, path, headers and status.",
+    "sampling": "`options.tracesSampleRate` 0 means every root is sampled out."
+  },
+  "scenarios": [
+    {
+      "name": "a log carries severity, resource and identity",
+      "capability": "otlp",
+      "options": {
+        "release": "1.2.3",
+        "environment": "staging",
+        "service": "api"
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/users/:id",
+              "path": "/users/7",
+              "headers": {
+                "baggage": "tasalio.device_id=d1,tasalio.session_id=s1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "logger.info",
+              "args": [
+                "loaded user",
+                {
+                  "user_id": "7"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "loaded user",
+              "severityNumber": 9,
+              "severityText": "info",
+              "traceId": "any",
+              "resource": {
+                "service.name": "api",
+                "service.version": "1.2.3",
+                "deployment.environment.name": "staging"
+              },
+              "attributes": {
+                "device.id": "d1",
+                "session.id": "s1",
+                "user_id": "7"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "logs in one request share its trace id, even with tracing sampled out",
+      "capability": "otlp",
+      "options": {
+        "tracesSampleRate": 0
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/"
+            }
+          ],
+          "steps": [
+            {
+              "do": "logger.info",
+              "args": [
+                "one"
+              ]
+            },
+            {
+              "do": "captureException",
+              "args": [
+                "error(boom)"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "one"
+            },
+            "capture": {
+              "traceId": "trace"
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {},
+            "same": {
+              "trace_id": "trace"
+            }
+          }
+        ],
+        "requests": {
+          "/v1/traces": 0
+        }
+      }
+    },
+    {
+      "name": "an incoming traceparent is continued",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "POST",
+              "route": "/orders",
+              "path": "/orders",
+              "status": 201,
+              "headers": {
+                "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "parentSpanId": "00f067aa0ba902b7",
+              "kind": 2,
+              "name": "POST /orders",
+              "attributes": {
+                "http.request.method": "POST",
+                "http.route": "/orders",
+                "http.response.status_code": 201
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a parent that says not sampled is followed",
+      "capability": "otlp",
+      "options": {
+        "tracesSampleRate": 1
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/traces": 0
+        }
+      }
+    },
+    {
+      "name": "a 4xx response is not a span error, a 5xx is",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/a",
+              "path": "/a",
+              "status": 404
+            }
+          ]
+        },
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/b",
+              "path": "/b",
+              "status": 503
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "GET /a",
+              "status": {
+                "code": 0
+              }
+            }
+          },
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "GET /b",
+              "status": {
+                "code": 2
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an error log with an exception is also an error, once",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.error",
+          "args": [
+            "charge failed",
+            {
+              "exception": "error(card declined)"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "charge failed",
+              "severityNumber": 17
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "mechanism": {
+                "type": "logger",
+                "handled": true
+              },
+              "exceptions": [
+                {
+                  "value": "card declined"
+                }
+              ]
+            }
+          }
+        ],
+        "errorCount": {
+          "card declined": 1
+        }
+      }
+    },
+    {
+      "name": "log attributes are scrubbed before sending",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.warn",
+          "args": [
+            "login",
+            {
+              "password": "hunter2",
+              "user_token": "abc",
+              "plan": "pro"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "attributes": {
+                "password": "[Filtered]",
+                "user_token": "[Filtered]",
+                "plan": "pro"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "startSpan returns the callback value and nests under the request",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/"
+            }
+          ],
+          "steps": [
+            {
+              "do": "startSpan",
+              "args": [
+                "load cart"
+              ],
+              "steps": [
+                {
+                  "do": "value",
+                  "args": [
+                    42
+                  ]
+                }
+              ],
+              "returns": 42
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "GET /"
+            },
+            "capture": {
+              "spanId": "root"
+            }
+          },
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "load cart"
+            },
+            "same": {
+              "parentSpanId": "root"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a trace keeps at most 1000 spans and counts the rest",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/"
+            }
+          ],
+          "steps": [
+            {
+              "do": "repeat",
+              "args": [
+                1200
+              ],
+              "steps": [
+                {
+                  "do": "startSpan",
+                  "args": [
+                    "child"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "spanCount": 1000,
+        "report": [
+          {
+            "reason": "queue_overflow",
+            "category": "span",
+            "quantity": 201
+          }
+        ]
+      }
+    },
+    {
+      "name": "OTLP 502 is retried, 400 is final",
+      "capability": "otlp",
+      "respond": [
+        {
+          "endpoint": "/v1/logs",
+          "status": 502
+        },
+        {
+          "endpoint": "/v1/logs",
+          "status": 202
+        },
+        {
+          "endpoint": "/v1/logs",
+          "status": 400
+        }
+      ],
+      "steps": [
+        {
+          "do": "logger.info",
+          "args": [
+            "first"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        },
+        {
+          "do": "logger.info",
+          "args": [
+            "second"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": false
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/logs": 3
+        }
+      }
+    },
+    {
+      "name": "outgoing requests to propagation targets carry the trace and identity, others do not",
+      "capability": "otlp",
+      "options": {
+        "tracePropagationTargets": [
+          "api.internal"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "baggage": "tasalio.device_id=d1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.internal/x"
+              ]
+            },
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.stripe.com/v1/charges"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "hostRequests": [
+          {
+            "url": "https://api.internal/x",
+            "headers": {
+              "traceparent": "any",
+              "baggage": {
+                "contains": "tasalio.device_id=d1"
+              }
+            }
+          },
+          {
+            "url": "https://api.stripe.com/v1/charges",
+            "headers": {
+              "traceparent": null,
+              "baggage": null
+            }
+          }
+        ],
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "kind": 3,
+              "attributes": {
+                "server.address": "api.internal"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

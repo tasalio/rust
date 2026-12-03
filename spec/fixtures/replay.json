@@ -1,0 +1,214 @@
+{
+  "$comment": "Session replay in the browser SDK (SPEC section 12, api.md section 19.2).",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "clock": "`{do: \"advance\", args: [ms]}` moves the runner's fake clock. `{do: \"interact\"}` simulates input on the page. `replayEnd` ends the recording (page hide). Items on /v1/replay are matched as `replay: {segment, bytes}`."
+  },
+  "scenarios": [
+    {
+      "name": "a recording under 5 seconds sends nothing",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "advance",
+          "args": [
+            3000
+          ]
+        },
+        {
+          "do": "replayEnd"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 0
+        }
+      }
+    },
+    {
+      "name": "a sampled session sends segments every 5 seconds",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            11000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            }
+          },
+          {
+            "replay": {
+              "segment": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an error sends the buffered minute and links the replay",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 0,
+          "onErrorSampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            20000
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "replay_id": "any"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "no consent, no replay",
+      "capability": "replay",
+      "options": {
+        "consent": "pending",
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            11000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 0
+        }
+      }
+    },
+    {
+      "name": "429 stops the recording for the session",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "respond": [
+        {
+          "endpoint": "/v1/replay",
+          "status": 429
+        }
+      ],
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            30000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 1
+        }
+      }
+    },
+    {
+      "name": "replay disabled in /v1/config records nothing",
+      "capability": "replay",
+      "options": {
+        "replay": {}
+      },
+      "config": {
+        "replay": {
+          "enabled": false
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            11000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 0
+        }
+      }
+    }
+  ]
+}
