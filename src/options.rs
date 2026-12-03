@@ -5,13 +5,11 @@ use std::fmt;
 use std::sync::Arc;
 
 /// A `before*` hook: gets the record as JSON, returns it (changed or not), or `None` to drop it.
-pub type Hook = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
-
-/// Where the SDK writes its own messages.
-pub type Logger = Arc<dyn Fn(Level, &str) + Send + Sync>;
-
-/// Replaces the HTTP client: one request in, one response out (status 0 for no answer). For tests.
-pub type Transport = Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>;
+pub(crate) type Hook = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
+pub(crate) type Logger = Arc<dyn Fn(Level, &str) + Send + Sync>;
+pub(crate) type Transport = Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>;
+#[cfg(feature = "reqwest")]
+pub(crate) type ReqwestClient = Arc<dyn Fn() -> ::reqwest::Result<::reqwest::blocking::Client> + Send + Sync>;
 
 /// Severity of a log record, an error, or one of the SDK's own messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,60 +61,50 @@ impl fmt::Display for Level {
     }
 }
 
-/// Every option of the spec. Fields left `None` are read from their `TASALIO_*` environment
-/// variable, then fall back to the default; a value set here always wins.
+/// Every option of the spec, set with builder methods:
+/// `Options::new().key("tsl_sk_...").release(tasalio::release!())`.
+///
+/// Options left unset are read from their `TASALIO_*` environment variable, then fall back to the
+/// default; a value set here always wins.
 #[derive(Clone)]
 pub struct Options {
-    /// The project's secret key, `tsl_sk_…` (`TASALIO_KEY`). Without one the client is inert.
-    pub key: Option<String>,
-    /// Ingest address (`TASALIO_HOST`), default `https://in.tasalio.com`.
-    pub host: Option<String>,
-    /// `false` makes the client inert without a word (`TASALIO_ENABLED`).
-    pub enabled: Option<bool>,
-    /// Log every drop, hold and response (`TASALIO_DEBUG`).
-    pub debug: Option<bool>,
-    /// `TASALIO_RELEASE`, else the platform's commit variable. See [`release!`](crate::release).
-    pub release: Option<String>,
-    /// `TASALIO_ENVIRONMENT`, default `production`.
-    pub environment: Option<String>,
-    /// `service.name` on logs and spans (`TASALIO_SERVICE`), default the executable's name.
-    pub service: Option<String>,
-    pub errors: bool,
-    pub events: bool,
-    pub logs: bool,
-    pub traces: bool,
-    /// Random per occurrence, default 1.
-    pub error_sample_rate: Option<f64>,
-    /// Deterministic per person, default 1.
-    pub event_sample_rate: Option<f64>,
-    /// Decided at the root by trace id (`TASALIO_TRACES_SAMPLE_RATE`), default 1.
-    pub traces_sample_rate: Option<f64>,
-    /// Queued items that trigger a send, default 100.
-    pub flush_at: usize,
-    pub flush_interval_ms: u64,
-    pub max_queue_size: usize,
-    pub request_timeout_ms: u64,
-    /// The whole budget of `close()`, default 2000.
-    pub shutdown_timeout_ms: u64,
-    /// Send request headers that identify a person (cookies, `Authorization`, client IPs).
-    pub send_default_pii: bool,
-    /// Added to the built-in list of keys whose values become `[Filtered]`.
-    pub redacted_keys: Vec<String>,
-    /// Errors whose type or message contains one of these are not sent.
-    pub ignore_errors: Vec<String>,
-    pub before_send: Option<Hook>,
-    pub before_track: Option<Hook>,
-    pub before_breadcrumb: Option<Hook>,
-    pub before_send_log: Option<Hook>,
-    pub before_send_span: Option<Hook>,
-    /// `false` skips the panic hook, the only default integration.
-    pub default_integrations: bool,
-    /// Hosts (and their subdomains) whose outgoing requests get `traceparent` and `baggage`.
-    pub trace_propagation_targets: Vec<String>,
-    /// Tags on every error, re-applied by `reset()`.
-    pub tags: BTreeMap<String, String>,
-    pub logger: Option<Logger>,
-    pub transport: Option<Transport>,
+    pub(crate) key: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) debug: Option<bool>,
+    pub(crate) release: Option<String>,
+    pub(crate) environment: Option<String>,
+    pub(crate) service: Option<String>,
+    pub(crate) errors: bool,
+    pub(crate) events: bool,
+    pub(crate) logs: bool,
+    pub(crate) traces: bool,
+    pub(crate) error_sample_rate: Option<f64>,
+    pub(crate) event_sample_rate: Option<f64>,
+    pub(crate) traces_sample_rate: Option<f64>,
+    pub(crate) flush_at: usize,
+    pub(crate) flush_interval_ms: u64,
+    pub(crate) max_queue_size: usize,
+    pub(crate) request_timeout_ms: u64,
+    pub(crate) shutdown_timeout_ms: u64,
+    pub(crate) send_default_pii: bool,
+    pub(crate) attach_stacktrace: bool,
+    pub(crate) in_app_include: Vec<String>,
+    pub(crate) in_app_exclude: Vec<String>,
+    pub(crate) redacted_keys: Vec<String>,
+    pub(crate) ignore_errors: Vec<String>,
+    pub(crate) before_send: Option<Hook>,
+    pub(crate) before_track: Option<Hook>,
+    pub(crate) before_breadcrumb: Option<Hook>,
+    pub(crate) before_send_log: Option<Hook>,
+    pub(crate) before_send_span: Option<Hook>,
+    pub(crate) default_integrations: bool,
+    pub(crate) trace_propagation_targets: Vec<String>,
+    pub(crate) tags: BTreeMap<String, String>,
+    pub(crate) logger: Option<Logger>,
+    pub(crate) transport: Option<Transport>,
+    #[cfg(feature = "reqwest")]
+    pub(crate) reqwest_client: Option<ReqwestClient>,
 }
 
 impl Default for Options {
@@ -142,6 +130,9 @@ impl Default for Options {
             request_timeout_ms: 10_000,
             shutdown_timeout_ms: 2000,
             send_default_pii: false,
+            attach_stacktrace: false,
+            in_app_include: Vec::new(),
+            in_app_exclude: Vec::new(),
             redacted_keys: Vec::new(),
             ignore_errors: Vec::new(),
             before_send: None,
@@ -154,7 +145,126 @@ impl Default for Options {
             tags: BTreeMap::new(),
             logger: None,
             transport: None,
+            #[cfg(feature = "reqwest")]
+            reqwest_client: None,
         }
+    }
+}
+
+fn strings(items: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
+    items.into_iter().map(Into::into).collect()
+}
+
+macro_rules! setters {
+    ($($(#[$doc:meta])* $name:ident($v:ident: $t:ty) = $e:expr;)*) => {
+        impl Options {
+            $($(#[$doc])* pub fn $name(mut self, $v: $t) -> Self { self.$name = $e; self })*
+        }
+    };
+}
+
+setters! {
+    /// The project's secret key, `tsl_sk_…` (`TASALIO_KEY`). Without one the client is inert.
+    key(v: impl Into<String>) = Some(v.into());
+    /// Ingest address (`TASALIO_HOST`), default `https://in.tasalio.com`.
+    host(v: impl Into<String>) = Some(v.into());
+    /// `false` makes the client inert without a word (`TASALIO_ENABLED`).
+    enabled(v: bool) = Some(v);
+    /// Logs every drop, hold and response (`TASALIO_DEBUG`).
+    debug(v: bool) = Some(v);
+    /// `TASALIO_RELEASE`, else the platform's or CI's commit variable. See [`release!`](crate::release).
+    release(v: impl Into<String>) = Some(v.into());
+    /// `TASALIO_ENVIRONMENT`, default `production`.
+    environment(v: impl Into<String>) = Some(v.into());
+    /// `service.name` on logs and spans (`TASALIO_SERVICE`), default the executable's name.
+    service(v: impl Into<String>) = Some(v.into());
+    /// `false` sends no errors.
+    errors(v: bool) = v;
+    /// `false` sends no events.
+    events(v: bool) = v;
+    /// `false` sends no logs.
+    logs(v: bool) = v;
+    /// `false` sends no spans.
+    traces(v: bool) = v;
+    /// Random per occurrence, from 0 to 1, default 1.
+    error_sample_rate(v: f64) = Some(v);
+    /// Deterministic per person, from 0 to 1, default 1.
+    event_sample_rate(v: f64) = Some(v);
+    /// Decided at the root by trace id (`TASALIO_TRACES_SAMPLE_RATE`), default 1.
+    traces_sample_rate(v: f64) = Some(v);
+    /// Queued records that trigger a send, default 100.
+    flush_at(v: usize) = v;
+    /// Default 5000.
+    flush_interval_ms(v: u64) = v;
+    /// Records kept per endpoint while the host is down, default 1000; the oldest go first.
+    max_queue_size(v: usize) = v;
+    /// One deadline per request, body included, default 10000.
+    request_timeout_ms(v: u64) = v;
+    /// The whole budget of `close()`, and of the flush after a panic, default 2000.
+    shutdown_timeout_ms(v: u64) = v;
+    /// Keeps request headers that identify a person (cookies, `Authorization`, client IPs).
+    send_default_pii(v: bool) = v;
+    /// Captures a stack for `capture_error`, `capture_message` and tracing `ERROR` events.
+    /// Default `false`: panics always carry their stack, anyhow and eyre errors the backtrace
+    /// they captured.
+    attach_stacktrace(v: bool) = v;
+    /// Function path prefixes that are your code, such as `my_app::`. Wins over `in_app_exclude`.
+    in_app_include(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// Function path prefixes that are not your code, such as `my_vendored_sdk::`.
+    in_app_exclude(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// Added to the built-in list of keys whose values become `[Filtered]`.
+    redacted_keys(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// Errors whose type or message contains one of these are not sent.
+    ignore_errors(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// Changes an error (as JSON) or drops it with `None`.
+    before_send(f: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) = Some(Arc::new(f));
+    /// Changes an event or drops it with `None`.
+    before_track(f: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) = Some(Arc::new(f));
+    /// Changes a breadcrumb or drops it with `None`.
+    before_breadcrumb(f: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) = Some(Arc::new(f));
+    /// Changes an OTLP log record or drops it with `None`.
+    before_send_log(f: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) = Some(Arc::new(f));
+    /// Changes an OTLP span or drops it with `None`.
+    before_send_span(f: impl Fn(Value) -> Option<Value> + Send + Sync + 'static) = Some(Arc::new(f));
+    /// `false` skips the panic hook, the only default integration.
+    default_integrations(v: bool) = v;
+    /// Hosts (and their subdomains) whose outgoing requests get `traceparent` and `baggage`.
+    trace_propagation_targets(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// Where the SDK writes its own messages; default `tracing` (target `tasalio`), else stderr.
+    logger(f: impl Fn(Level, &str) + Send + Sync + 'static) = Some(Arc::new(f));
+    /// Replaces the HTTP client: one request in, one response out (status 0 for no answer).
+    /// [`hyper::transport`](crate::hyper::transport) makes one from your hyper client.
+    transport(f: impl Fn(HttpRequest) -> HttpResponse + Send + Sync + 'static) = Some(Arc::new(f));
+}
+
+impl Options {
+    pub fn new() -> Options {
+        Options::default()
+    }
+
+    /// A tag on every error, re-applied by `reset()`.
+    pub fn tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.tags.insert(key.into(), value.into());
+        self
+    }
+
+    /// Sends with your configured reqwest blocking client, so its root certificates, proxy and
+    /// TLS settings apply. The function runs once, on the SDK's own thread, so it may build the
+    /// client even when you call this inside an async runtime. Default headers and cookies you
+    /// set on that client go to Tasalio too.
+    ///
+    /// ```no_run
+    /// let options = tasalio::Options::new().reqwest_client(|| {
+    ///     reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(5)).build()
+    /// });
+    /// ```
+    #[cfg(feature = "reqwest")]
+    pub fn reqwest_client(
+        mut self,
+        f: impl Fn() -> ::reqwest::Result<::reqwest::blocking::Client> + Send + Sync + 'static,
+    ) -> Self {
+        self.reqwest_client = Some(Arc::new(f));
+        self
     }
 }
 
@@ -170,16 +280,54 @@ impl fmt::Debug for Options {
     }
 }
 
-const PLATFORM_RELEASE: [&str; 8] = [
+/// SPEC section 23, in order. `GITHUB_SHA` stands for the pull request's head commit first.
+const RELEASE_VARS: [&str; 29] = [
+    "TASALIO_RELEASE",
     "VERCEL_GIT_COMMIT_SHA",
     "CF_PAGES_COMMIT_SHA",
     "RENDER_GIT_COMMIT",
     "RAILWAY_GIT_COMMIT_SHA",
-    "FLY_IMAGE_REF",
     "HEROKU_SLUG_COMMIT",
+    "HEROKU_BUILD_COMMIT",
+    "SOURCE_VERSION",
+    "FORGE_DEPLOY_COMMIT",
+    "LARAVEL_CLOUD_DEPLOY_UUID",
+    "VAPOR_COMMIT_HASH",
     "GITHUB_SHA",
+    "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
     "CI_COMMIT_SHA",
+    "BITBUCKET_COMMIT",
+    "CIRCLE_SHA1",
+    "BUILD_SOURCEVERSION",
+    "CODEBUILD_RESOLVED_SOURCE_VERSION",
+    "AWS_COMMIT_ID",
+    "BUILDKITE_COMMIT",
+    "DRONE_COMMIT_SHA",
+    "SEMAPHORE_GIT_SHA",
+    "CIRRUS_CHANGE_IN_REPO",
+    "CM_COMMIT",
+    "GIT_CLONE_COMMIT_HASH",
+    "TRAVIS_PULL_REQUEST_SHA",
+    "COMMIT_REF",
+    "GIT_COMMIT",
+    "BUILD_VCS_NUMBER",
 ];
+
+fn detect_release(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    RELEASE_VARS.iter().find_map(|name| {
+        let value = if *name == "GITHUB_SHA" { pull_request_head(&env).or_else(|| env(name)) } else { env(name) };
+        value.filter(|v| v != name && *v != format!("${name}") && *v != format!("${{{name}}}"))
+    })
+}
+
+/// On a GitHub Actions pull request, `GITHUB_SHA` is a merge commit; the head is in the event file.
+fn pull_request_head(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !env("GITHUB_EVENT_NAME")?.starts_with("pull_request") {
+        return None;
+    }
+    let event = Value::parse(&std::fs::read(env("GITHUB_EVENT_PATH")?).ok()?)?;
+    event.pointer("/pull_request/head/sha")?.as_str().map(str::to_owned)
+}
 
 /// Options with every default and env var applied.
 pub(crate) struct Config {
@@ -237,12 +385,7 @@ impl Config {
             }
             rate
         });
-        let release = opts
-            .release
-            .clone()
-            .or_else(|| env("TASALIO_RELEASE"))
-            .or_else(|| PLATFORM_RELEASE.iter().find_map(|n| env(n)))
-            .unwrap_or_default();
+        let release = opts.release.clone().or_else(|| detect_release(env)).unwrap_or_default();
         let service = opts.service.clone().or_else(|| env("TASALIO_SERVICE")).unwrap_or_else(|| {
             std::env::current_exe()
                 .ok()
@@ -280,11 +423,27 @@ pub(crate) struct Diag {
     logger: Option<Logger>,
     debug: bool,
     seen: std::sync::Mutex<std::collections::HashMap<&'static str, std::time::Instant>>,
+    /// Lines from the panic hook, written later by the sender thread.
+    later: std::sync::Mutex<Vec<(Level, String)>>,
 }
 
 impl Diag {
     pub(crate) fn new(logger: Option<Logger>, debug: bool) -> Diag {
-        Diag { logger, debug, seen: Default::default() }
+        Diag { logger, debug, seen: Default::default(), later: Default::default() }
+    }
+
+    pub(crate) fn write_later(&self) {
+        let lines = std::mem::take(&mut *self.later.lock().unwrap_or_else(|e| e.into_inner()));
+        for (level, message) in lines {
+            self.write(level, &message);
+        }
+    }
+
+    fn write(&self, level: Level, message: &str) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.logger {
+            Some(logger) => logger(level, message),
+            None => default_log(level, message),
+        }));
     }
 
     /// `cause` groups repeats: the same cause logs at most once a minute unless `debug` is on.
@@ -300,10 +459,14 @@ impl Diag {
             }
             seen.insert(cause, now);
         }
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.logger {
-            Some(logger) => logger(level, message),
-            None => default_log(level, message),
-        }));
+        if crate::scope::in_panic_hook() {
+            let mut later = self.later.lock().unwrap_or_else(|e| e.into_inner());
+            if later.len() < 20 {
+                later.push((level, message.to_owned()));
+            }
+            return;
+        }
+        self.write(level, message);
     }
 
     pub(crate) fn debug(&self, message: &str) {
@@ -326,4 +489,42 @@ fn default_log(level: Level, message: &str) {
 #[cfg(not(feature = "tracing"))]
 fn default_log(level: Level, message: &str) {
     eprintln!("[tasalio] {level}: {message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_follows_the_spec_order() {
+        let from = |vars: &'static [(&str, &str)]| {
+            detect_release(move |name| vars.iter().find(|v| v.0 == name).map(|v| v.1.to_owned()))
+        };
+        assert_eq!(from(&[("GITHUB_SHA", "merge"), ("HEROKU_BUILD_COMMIT", "heroku")]).as_deref(), Some("heroku"));
+        assert_eq!(from(&[("CIRCLE_SHA1", "$CIRCLE_SHA1"), ("GIT_COMMIT", "abc")]).as_deref(), Some("abc"));
+        assert_eq!(from(&[("FLY_IMAGE_REF", "registry.fly.io/app:tag")]), None);
+        let event = std::env::temp_dir().join(format!("tasalio-event-{}.json", std::process::id()));
+        std::fs::write(&event, r#"{"pull_request":{"head":{"sha":"head"}}}"#).unwrap();
+        let path: &'static str = Box::leak(event.to_string_lossy().into_owned().into_boxed_str());
+        let vars: &'static [(&str, &str)] = Box::leak(Box::new([
+            ("GITHUB_SHA", "merge"),
+            ("GITHUB_EVENT_NAME", "pull_request_target"),
+            ("GITHUB_EVENT_PATH", path),
+        ]));
+        assert_eq!(from(vars).as_deref(), Some("head"));
+        let _ = std::fs::remove_file(event);
+    }
+
+    #[test]
+    fn the_readme_lists_every_option() {
+        let readme = include_str!("../README.md");
+        let source = include_str!("options.rs").split("#[cfg(test)]").next().unwrap();
+        for line in source.lines().map(str::trim) {
+            let setter = line.split_once("(v: ").or(line.split_once("(f: ")).filter(|_| line.ends_with(';'));
+            let method = line.strip_prefix("pub fn ").and_then(|l| l.split_once("(mut self"));
+            if let Some((name, _)) = setter.or(method) {
+                assert!(readme.contains(&format!("`{name}`")), "the README's options table misses `{name}`");
+            }
+        }
+    }
 }

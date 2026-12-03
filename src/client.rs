@@ -2,9 +2,10 @@ use crate::error;
 use crate::options::{Config, Diag, Level, Options};
 use crate::scope::{self, Entry, Scope, ScopeFuture, Trace};
 use crate::trace::{self, SpanData};
-use crate::transport::{self, HttpRequest, Kind, Sender, Shared};
+use crate::transport::{HttpRequest, Kind, Sender, Shared};
 use crate::util::{self, valid_id};
 use crate::{Map, ToJson, Value, json};
+use std::backtrace::Backtrace;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 use std::future::Future;
@@ -23,19 +24,56 @@ const CANONICAL_TRAITS: [&str; 5] = ["$email", "$name", "$username", "$avatar", 
 const MAX_SPANS_PER_TRACE: usize = 1000;
 const MAX_BREADCRUMBS: usize = 50;
 
-/// Per-call additions for one capture, event or identify.
+/// Per-call additions for one capture, event or identify:
+/// `CallOptions::new().user_id("42").tag("plan", "pro")`.
 #[derive(Clone, Debug, Default)]
 pub struct CallOptions {
+    pub(crate) user_id: Option<String>,
+    pub(crate) device_id: Option<String>,
+    pub(crate) handled: Option<bool>,
+    pub(crate) tags: BTreeMap<String, String>,
+    pub(crate) context: Option<Value>,
+    pub(crate) fingerprint: Vec<String>,
+}
+
+impl CallOptions {
+    pub fn new() -> CallOptions {
+        CallOptions::default()
+    }
+
     /// This call's user only; an invalid one refuses an event and strips identity from an error.
-    pub user_id: Option<String>,
-    pub device_id: Option<String>,
-    /// `Some(false)` marks an error the app did not handle.
-    pub handled: Option<bool>,
-    pub tags: BTreeMap<String, String>,
+    pub fn user_id(mut self, id: impl Into<String>) -> Self {
+        self.user_id = Some(id.into());
+        self
+    }
+
+    pub fn device_id(mut self, id: impl Into<String>) -> Self {
+        self.device_id = Some(id.into());
+        self
+    }
+
+    /// `false` marks an error the app did not handle.
+    pub fn handled(mut self, handled: bool) -> Self {
+        self.handled = Some(handled);
+        self
+    }
+
+    pub fn tag(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.tags.insert(key.into(), value.into());
+        self
+    }
+
     /// Merged into the error's context.
-    pub context: Option<Value>,
+    pub fn context(mut self, context: impl ToJson) -> Self {
+        self.context = Some(context.into_json());
+        self
+    }
+
     /// Set only to group on purpose; never per occurrence.
-    pub fingerprint: Vec<String>,
+    pub fn fingerprint(mut self, parts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.fingerprint = parts.into_iter().map(Into::into).collect();
+        self
+    }
 }
 
 /// A heartbeat signal (api.md section 18.2).
@@ -51,7 +89,8 @@ pub enum CheckIn {
 pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) diag: Arc<Diag>,
-    pub(crate) shared: Option<Arc<Shared>>,
+    /// The sender and the process it was started in; a forked child starts its own.
+    sender: Option<Mutex<(u32, Arc<Shared>)>>,
     pub(crate) root: Arc<Mutex<Scope>>,
     otlp: bool,
     seen: Mutex<VecDeque<(String, Instant)>>,
@@ -60,8 +99,8 @@ pub(crate) struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Some(shared) = &self.shared {
-            shared.flush(Duration::ZERO, true);
+        if let Some(sender) = &self.sender {
+            lock(sender).1.flush(Duration::ZERO, true);
         }
     }
 }
@@ -74,7 +113,7 @@ pub struct Client {
 
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Client").field("enabled", &self.inner.shared.is_some()).finish_non_exhaustive()
+        f.debug_struct("Client").field("enabled", &self.inner.sender.is_some()).finish_non_exhaustive()
     }
 }
 
@@ -83,7 +122,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Runs a `before*` hook. A hook that panics or returns something that is not a record drops only that record.
-fn hook(diag: &Diag, hook: &Option<crate::Hook>, record: Value) -> Option<Value> {
+fn hook(diag: &Diag, hook: &Option<crate::options::Hook>, record: Value) -> Option<Value> {
     let Some(hook) = hook else { return Some(record) };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(record))) {
         Ok(Some(v)) if v.is_object() => Some(v),
@@ -112,7 +151,13 @@ impl Client {
             diag.log(Level::Warn, "options", warning);
         }
         let otlp = !config.key.starts_with("tsl_pk_");
-        let sender = config.opts.transport.clone().or_else(transport::default_transport);
+        #[cfg(feature = "reqwest")]
+        let sender =
+            config.opts.transport.clone().or_else(|| {
+                Some(crate::transport::reqwest_transport(config.opts.reqwest_client.clone(), diag.clone()))
+            });
+        #[cfg(not(feature = "reqwest"))]
+        let sender = config.opts.transport.clone();
         let shared = if !config.enabled {
             None
         } else if config.key.is_empty() {
@@ -122,9 +167,13 @@ impl Client {
             if !otlp {
                 diag.log(Level::Warn, "public_key", "a public key (tsl_pk_...) sends errors and events only; logs and traces need the project's secret key (tsl_sk_...)");
             }
-            let mut context = json!({ "$lib": "tasalio-rust", "$lib_version": crate::VERSION, "$spec": crate::SPEC, "environment": config.environment });
+            let mut context = json!({ "$lib": "tasalio-rust", "$lib_version": crate::VERSION, "$spec": crate::SPEC, "environment": config.environment, "$os": util::os_name() });
             if !config.release.is_empty() {
                 context["release"] = json!(config.release);
+            }
+            let os_version = util::os_version();
+            if let Some(version) = &os_version {
+                context["$os_version"] = json!(version);
             }
             let mut resource = Map::new();
             resource.insert("service.name".into(), json!(config.service));
@@ -135,8 +184,15 @@ impl Client {
             resource.insert("telemetry.sdk.name".into(), json!("tasalio-rust"));
             resource.insert("telemetry.sdk.version".into(), json!(crate::VERSION));
             resource.insert("telemetry.sdk.language".into(), json!("rust"));
+            resource.insert("os.type".into(), json!(util::os_type()));
+            if let Some(version) = os_version {
+                resource.insert("os.version".into(), json!(version));
+            }
+            resource.insert("host.arch".into(), json!(util::host_arch()));
+            resource.insert("process.runtime.name".into(), json!("rustc"));
+            resource.insert("process.runtime.version".into(), json!(env!("TASALIO_RUSTC_VERSION")));
             let opts = &config.opts;
-            Some(Shared::start(
+            let shared = Shared::start(
                 Sender {
                     host: config.host.clone(),
                     key: config.key.clone(),
@@ -149,8 +205,9 @@ impl Client {
                     resource: json!({ "attributes": trace::attributes(&resource) }).to_string(),
                     diag: diag.clone(),
                 },
-                true,
-            ))
+                None,
+            );
+            Some(Mutex::new((std::process::id(), shared)))
         } else {
             diag.log(Level::Error, "no_transport", "no HTTP client: turn on the reqwest feature, or set Options::transport (tasalio::hyper::transport with the hyper feature); nothing will be sent");
             None
@@ -160,7 +217,7 @@ impl Client {
             inner: Arc::new(Inner {
                 config,
                 diag,
-                shared,
+                sender: shared,
                 root: Arc::new(Mutex::new(root)),
                 otlp,
                 seen: Mutex::default(),
@@ -177,19 +234,31 @@ impl Client {
         &self.inner.config.opts
     }
 
-    fn remote(&self, key: &str) -> Value {
-        let Some(shared) = &self.inner.shared else { return Value::Null };
+    /// The sender of this process: after a fork the child starts a new one with an empty queue,
+    /// and the parent keeps its own.
+    pub(crate) fn shared(&self) -> Option<Arc<Shared>> {
+        let mut slot = lock(self.inner.sender.as_ref()?);
+        let pid = std::process::id();
+        if slot.0 != pid {
+            let remote = slot.1.remote.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let child = Shared::start(slot.1.cfg.clone(), Some(remote));
+            std::mem::forget(std::mem::replace(&mut *slot, (pid, child)));
+        }
+        Some(slot.1.clone())
+    }
+
+    fn remote(shared: &Shared, key: &str) -> Value {
         let remote = shared.remote.read().unwrap_or_else(|e| e.into_inner());
         remote.as_ref().map_or(Value::Null, |r| r.pointer(key).cloned().unwrap_or(Value::Null))
     }
 
     /// The sender, unless the client is inert: disabled, without a key, or turned off by the server.
-    fn live(&self) -> Option<&Arc<Shared>> {
-        let shared = self.inner.shared.as_ref()?;
-        if self.remote("/enabled") == json!(false) {
+    fn live(&self) -> Option<Arc<Shared>> {
+        let shared = self.shared()?;
+        if Self::remote(&shared, "/enabled") == json!(false) {
             return None;
         }
-        if let Some(min) = self.remote("/min_sdk_version/tasalio-rust").as_str() {
+        if let Some(min) = Self::remote(&shared, "/min_sdk_version/tasalio-rust").as_str() {
             if semver(crate::VERSION) < semver(min) {
                 self.inner.diag.log(
                     Level::Warn,
@@ -202,19 +271,21 @@ impl Client {
         Some(shared)
     }
 
-    fn on(&self, product: &str) -> bool {
+    /// The sender when `product` is on, here and on the server.
+    pub(crate) fn live_for(&self, product: &str) -> Option<Arc<Shared>> {
+        let shared = self.live()?;
         let local = match product {
             "errors" => self.opts().errors,
             "events" => self.opts().events,
             "logs" => self.opts().logs && self.inner.otlp,
             _ => self.opts().traces && self.inner.otlp,
         };
-        local && self.remote(&format!("/services/{product}")) != json!(false)
+        (local && Self::remote(&shared, &format!("/services/{product}")) != json!(false)).then_some(shared)
     }
 
     /// The code's rate, lowered (never raised) by the server's.
-    fn rate(&self, local: Option<f64>, key: &str) -> f64 {
-        let remote = self.remote(key).as_f64().filter(|r| (0.0..=1.0).contains(r));
+    fn rate(&self, shared: Option<&Shared>, local: Option<f64>, key: &str) -> f64 {
+        let remote = shared.and_then(|s| Self::remote(s, key).as_f64()).filter(|r| (0.0..=1.0).contains(r));
         match (local, remote) {
             (Some(l), Some(r)) => l.min(r),
             (Some(l), None) => l,
@@ -227,6 +298,23 @@ impl Client {
         scope::entry(self).map_or_else(|| self.inner.root.clone(), |e| e.scope)
     }
 
+    /// Reads the current scope without copying it. Inside the panic hook it waits at most
+    /// 50 ms for the lock, then reads an empty scope, so a panic raised under it cannot deadlock.
+    fn read<R>(&self, f: impl FnOnce(&Scope) -> R) -> R {
+        let scope = self.scope();
+        if scope::in_panic_hook() {
+            for _ in 0..50 {
+                match scope.try_lock() {
+                    Ok(guard) => return f(&guard),
+                    Err(std::sync::TryLockError::Poisoned(p)) => return f(&p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            return f(&Scope::default());
+        }
+        f(&lock(&scope))
+    }
+
     fn push(&self, shared: &Shared, kind: Kind, record: Value) -> bool {
         if shared.push(kind, record.to_string()) {
             return true;
@@ -237,7 +325,7 @@ impl Client {
 
     fn invalid(&self, kind: Kind, message: &str) {
         self.inner.diag.log(Level::Warn, "invalid", message);
-        if let Some(shared) = &self.inner.shared {
+        if let Some(shared) = self.shared() {
             shared.record("invalid", kind.category(), 1);
         }
     }
@@ -251,63 +339,61 @@ impl Client {
     // ---- errors ----
 
     /// Sends an error and its `source()` chain. Returns the event id, or `None` when dropped.
-    pub fn capture_error(&self, err: &dyn std::error::Error) -> Option<String> {
+    #[track_caller]
+    pub fn capture_error(&self, err: &(dyn std::error::Error + 'static)) -> Option<String> {
         self.capture_error_with(err, &CallOptions::default())
     }
 
-    pub fn capture_error_with(&self, err: &dyn std::error::Error, call: &CallOptions) -> Option<String> {
-        let frames = error::frames(&std::backtrace::Backtrace::force_capture());
-        self.capture(error::exceptions(err, frames), "error", "manual", false, call)
+    #[track_caller]
+    pub fn capture_error_with(&self, err: &(dyn std::error::Error + 'static), call: &CallOptions) -> Option<String> {
+        let error = Captured::new(error::exceptions(err), Stack::Here, "manual");
+        self.capture(error.at(std::panic::Location::caller()), call)
     }
 
     /// Sends a message as an error.
+    #[track_caller]
     pub fn capture_message(&self, message: &str, level: Level) -> Option<String> {
         self.capture_message_with(message, level, &CallOptions::default())
     }
 
+    #[track_caller]
     pub fn capture_message_with(&self, message: &str, level: Level, call: &CallOptions) -> Option<String> {
-        let frames = error::frames(&std::backtrace::Backtrace::force_capture());
-        self.capture(vec![error::exception("Message", message, frames)], level.error_level(), "manual", true, call)
+        let mut error = Captured::new(vec![error::exception("Message", message)], Stack::Here, "manual");
+        (error.level, error.synthetic) = (level.error_level(), true);
+        self.capture(error.at(std::panic::Location::caller()), call)
     }
 
     /// Sends an `anyhow::Error` with its chain and the backtrace it captured, if any.
     #[cfg(feature = "anyhow")]
+    #[track_caller]
     pub fn capture_anyhow(&self, err: &anyhow::Error) -> Option<String> {
-        let frames = match err.backtrace().status() {
-            std::backtrace::BacktraceStatus::Captured => error::frames(err.backtrace()),
-            _ => error::frames(&std::backtrace::Backtrace::force_capture()),
+        let stack = match err.backtrace().status() {
+            std::backtrace::BacktraceStatus::Captured => Stack::Borrowed(err.backtrace()),
+            _ => Stack::None,
         };
-        let chain: &dyn std::error::Error = err.as_ref();
-        self.capture(error::exceptions(chain, frames), "error", "manual", false, &CallOptions::default())
+        let chain: &(dyn std::error::Error + 'static) = err.as_ref();
+        let error = Captured::new(error::exceptions(chain), stack, "manual");
+        self.capture(error.at(std::panic::Location::caller()), &CallOptions::default())
     }
 
     /// Sends an `eyre::Report` with its chain and the backtrace its handler captured, if any.
     #[cfg(feature = "eyre")]
+    #[track_caller]
     pub fn capture_eyre(&self, report: &eyre::Report) -> Option<String> {
         let debug = format!("{report:?}");
-        let frames = match error::backtrace_in(&debug) {
-            Some(text) => error::parse(text),
-            None => error::frames(&std::backtrace::Backtrace::force_capture()),
-        };
-        let chain: &dyn std::error::Error = report.as_ref();
-        self.capture(error::exceptions(chain, frames), "error", "manual", false, &CallOptions::default())
+        let stack = error::backtrace_in(&debug).map_or(Stack::None, |text| Stack::Text(text.to_owned()));
+        let chain: &(dyn std::error::Error + 'static) = report.as_ref();
+        let error = Captured::new(error::exceptions(chain), stack, "manual");
+        self.capture(error.at(std::panic::Location::caller()), &CallOptions::default())
     }
 
-    pub(crate) fn capture(
-        &self,
-        exceptions: Vec<Value>,
-        level: &str,
-        mechanism: &str,
-        synthetic: bool,
-        call: &CallOptions,
-    ) -> Option<String> {
-        let shared = self.live()?;
-        if !self.on("errors") {
-            return None;
-        }
+    /// Every check runs before the stack is captured or resolved. The resolution and
+    /// `before_send` run on the sender thread when nothing waits for the hook's answer: always
+    /// for a panic, else when there is no `before_send`.
+    pub(crate) fn capture(&self, error: Captured<'_>, call: &CallOptions) -> Option<String> {
+        let shared = self.live_for("errors")?;
         let diag = &self.inner.diag;
         let opts = self.opts();
-        let scope = lock(&self.scope()).clone();
         let explicit = call.user_id.as_deref().map(valid_id);
         if explicit == Some(None) {
             diag.log(
@@ -316,14 +402,13 @@ impl Client {
                 "an explicit user id is not a valid id; the error is sent without identity",
             );
         }
-        let (user, device, session) = match explicit {
+        let device = call.device_id.as_deref().and_then(valid_id);
+        let (user, device, session) = self.read(|scope| match explicit {
             Some(None) => (None, None, None),
-            Some(Some(user)) => {
-                (Some(user), call.device_id.as_deref().and_then(valid_id).or(scope.device_id), scope.session_id)
-            }
-            None => (scope.user_id, call.device_id.as_deref().and_then(valid_id).or(scope.device_id), scope.session_id),
-        };
-        let first = exceptions.first().cloned().unwrap_or(Value::Null);
+            Some(Some(user)) => (Some(user), device.or(scope.device_id.clone()), scope.session_id.clone()),
+            None => (scope.user_id.clone(), device.or(scope.device_id.clone()), scope.session_id.clone()),
+        });
+        let first = error.exceptions.first().cloned().unwrap_or(Value::Null);
         let (kind, value) = (first["type"].as_str().unwrap_or(""), first["value"].as_str().unwrap_or(""));
         if DENY.iter().any(|d| value.contains(d))
             || opts
@@ -335,9 +420,7 @@ impl Client {
             shared.record("event_processor", "error", 1);
             return None;
         }
-        let top =
-            first["stack"].as_array().and_then(|s| s.last()).map(|f| f["function"].to_string()).unwrap_or_default();
-        let shape = format!("{kind}|{value}|{top}|{user:?}|{device:?}");
+        let shape = format!("{kind}|{value}|{}|{user:?}|{device:?}", error.at);
         {
             let mut seen = lock(&self.inner.seen);
             let now = Instant::now();
@@ -353,28 +436,43 @@ impl Client {
                 seen.pop_front();
             }
         }
-        let mut tags = scope.tags.clone();
-        tags.extend(call.tags.clone());
+        if util::random_f64() >= self.rate(Some(&shared), opts.error_sample_rate, "/error_sample_rate") {
+            shared.record("sample_rate", "error", 1);
+            return None;
+        }
+        let frames = match error.stack {
+            Stack::Here if opts.attach_stacktrace => Frames::Trace(Backtrace::force_capture()),
+            Stack::Here | Stack::None => Frames::Ready(Vec::new()),
+            Stack::Owned(trace) => Frames::Trace(trace),
+            Stack::Borrowed(trace) => Frames::Ready(error::frames(trace, opts)),
+            Stack::Text(text) => Frames::Text(text),
+        };
+        let (tags, context, breadcrumbs, request) = self.read(|scope| {
+            let mut tags = scope.tags.clone();
+            tags.extend(call.tags.clone());
+            let mut context = scope.context.clone();
+            if let Some(Value::Object(extra)) = &call.context {
+                context.extend(extra.clone());
+            }
+            if let Some(route) = &scope.route {
+                context.insert("$route".into(), json!(route));
+            }
+            (tags, context, json!(scope.breadcrumbs), scope.request.clone())
+        });
         let tags: Map<String, Value> =
             tags.into_iter().take(32).map(|(k, v)| (util::truncate(&k, 32), json!(util::truncate(&v, 200)))).collect();
-        let mut context = scope.context.clone();
-        if let Some(Value::Object(extra)) = &call.context {
-            context.extend(extra.clone());
-        }
-        if let Some(route) = &scope.route {
-            context.insert("$route".into(), json!(route));
-        }
         let context = util::properties(Value::Object(context), &opts.redacted_keys);
         let (trace_id, span_id) = self.trace_ids();
         let event_id = util::uuid();
+        let handled = call.handled.unwrap_or(error.mechanism == "manual" || error.mechanism == "logger");
         let mut item = json!({
             "event_id": event_id,
             "timestamp": util::iso8601(util::now_ms()),
-            "level": level,
+            "level": error.level,
             "environment": self.inner.config.environment,
-            "exceptions": exceptions,
-            "mechanism": { "type": mechanism, "handled": call.handled.unwrap_or(mechanism == "manual" || mechanism == "logger"), "synthetic": synthetic },
-            "breadcrumbs": scope.breadcrumbs,
+            "exceptions": error.exceptions,
+            "mechanism": { "type": error.mechanism, "handled": handled, "synthetic": error.synthetic },
+            "breadcrumbs": breadcrumbs,
             "tags": tags,
             "context": context,
         });
@@ -391,22 +489,38 @@ impl Client {
                 item[key] = json!(value);
             }
         }
-        if let Some(request) = scope.request {
+        if let Some(request) = request {
             item["request"] = request;
         }
         if !call.fingerprint.is_empty() {
             item["fingerprint"] =
                 json!(call.fingerprint.iter().take(8).map(|f| util::truncate(f, 128)).collect::<Vec<_>>());
         }
-        let Some(item) = hook(diag, &opts.before_send, item) else {
-            shared.record("before_send", "error", 1);
-            return None;
+        let client = self.clone();
+        let finish = move || {
+            let opts = client.opts();
+            let frames = frames.resolve(opts);
+            if let Some(first) = item["exceptions"].as_array_mut().and_then(|e| e.first_mut()) {
+                if !frames.is_empty() {
+                    first["stack"] = Value::Array(frames);
+                }
+            }
+            let item = hook(&client.inner.diag, &opts.before_send, item);
+            if item.is_none() {
+                client.shared().inspect(|s| s.record("before_send", "error", 1));
+            }
+            item.map(|i| i.to_string())
         };
-        if util::random_f64() >= self.rate(opts.error_sample_rate, "/error_sample_rate") {
-            shared.record("sample_rate", "error", 1);
-            return None;
+        let queued = if scope::in_panic_hook() || opts.before_send.is_none() {
+            shared.push_later(Kind::Error, Box::new(finish))
+        } else {
+            let json = finish()?;
+            shared.push(Kind::Error, json)
+        };
+        if !queued {
+            diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
         }
-        self.push(shared, Kind::Error, item).then_some(event_id)
+        queued.then_some(event_id)
     }
 
     // ---- events and identity ----
@@ -417,40 +531,40 @@ impl Client {
     }
 
     pub fn track_with(&self, name: &str, properties: impl ToJson, call: &CallOptions) {
-        let Some(shared) = self.live() else { return };
-        if !self.on("events") {
-            return;
-        }
+        let Some(shared) = self.live_for("events") else { return };
         if name.is_empty() || name.starts_with('$') {
             return self.invalid(
                 Kind::Event,
                 &format!("event name {name:?} is empty or reserved ($ names are the SDK's); not sent"),
             );
         }
-        let scope = lock(&self.scope()).clone();
-        let user = match call.user_id.as_deref().map(valid_id) {
-            Some(None) => {
-                return self.invalid(Kind::Event, "an explicit user id is not a valid id; the event is not sent");
-            }
-            Some(user) => user,
-            None => scope.user_id.clone(),
-        };
-        let device = match call.device_id.as_deref().map(valid_id) {
-            Some(None) => {
-                return self.invalid(Kind::Event, "an explicit device id is not a valid id; the event is not sent");
-            }
-            Some(device) => device,
-            None => scope.device_id.clone(),
-        };
-        let opts = self.opts();
-        let mut payload = scope.registered.clone();
-        payload.extend(util::properties(properties.into_json(), &opts.redacted_keys));
-        if let Some(route) = &scope.route {
-            payload.insert("$route".into(), json!(route));
+        let (user, device) = (call.user_id.as_deref().map(valid_id), call.device_id.as_deref().map(valid_id));
+        if user == Some(None) {
+            return self.invalid(Kind::Event, "an explicit user id is not a valid id; the event is not sent");
         }
-        let payload: Map<String, Value> = payload.into_iter().take(util::MAX_PROPERTIES).collect();
+        if device == Some(None) {
+            return self.invalid(Kind::Event, "an explicit device id is not a valid id; the event is not sent");
+        }
+        let opts = self.opts();
+        let properties = util::properties(properties.into_json(), &opts.redacted_keys);
+        let (user, device, session, mut payload) = self.read(|scope| {
+            let mut payload = scope.registered.clone();
+            payload.extend(properties);
+            if let Some(route) = &scope.route {
+                payload.insert("$route".into(), json!(route));
+            }
+            (
+                user.unwrap_or_else(|| scope.user_id.clone()),
+                device.unwrap_or_else(|| scope.device_id.clone()),
+                scope.session_id.clone(),
+                payload,
+            )
+        });
+        while payload.len() > util::MAX_PROPERTIES {
+            payload.pop_last();
+        }
         let mut item = json!({ "name": name, "event_id": util::uuid(), "timestamp": util::iso8601(util::now_ms()), "payload": payload });
-        for (key, value) in [("user_id", &user), ("device_id", &device), ("session_id", &scope.session_id)] {
+        for (key, value) in [("user_id", &user), ("device_id", &device), ("session_id", &session)] {
             if let Some(value) = value {
                 item[key] = json!(value);
             }
@@ -461,11 +575,11 @@ impl Client {
         };
         let unit = user.or(device);
         let sample = unit.map_or_else(util::random_f64, |u| util::sample_hash(&u));
-        if sample >= self.rate(opts.event_sample_rate, "/event_sample_rate") {
+        if sample >= self.rate(Some(&shared), opts.event_sample_rate, "/event_sample_rate") {
             shared.record("sample_rate", "event", 1);
             return;
         }
-        self.push(shared, Kind::Event, item);
+        self.push(&shared, Kind::Event, item);
     }
 
     /// Links the current device to `user_id`, makes it the scope's user, and sets traits.
@@ -489,24 +603,17 @@ impl Client {
 
     /// Changes the current user's traits.
     pub fn set_traits(&self, set: impl ToJson, set_once: impl ToJson) {
-        let scope = lock(&self.scope()).clone();
-        match scope.user_id {
-            Some(user) => self.send_traits(user, scope.device_id, set.into_json(), set_once.into_json(), Vec::new()),
-            None => self.invalid(Kind::Identify, "set_traits needs a user; call identify or set_user first"),
+        match self.read(|s| (s.user_id.clone(), s.device_id.clone())) {
+            (Some(user), device) => self.send_traits(user, device, set.into_json(), set_once.into_json(), Vec::new()),
+            (None, _) => self.invalid(Kind::Identify, "set_traits needs a user; call identify or set_user first"),
         }
     }
 
     pub fn unset_traits(&self, keys: &[&str]) {
-        let scope = lock(&self.scope()).clone();
-        match scope.user_id {
-            Some(user) => self.send_traits(
-                user,
-                scope.device_id,
-                Value::Null,
-                Value::Null,
-                keys.iter().map(|k| k.to_string()).collect(),
-            ),
-            None => self.invalid(Kind::Identify, "unset_traits needs a user; call identify or set_user first"),
+        let unset = keys.iter().map(|k| k.to_string()).collect();
+        match self.read(|s| (s.user_id.clone(), s.device_id.clone())) {
+            (Some(user), device) => self.send_traits(user, device, Value::Null, Value::Null, unset),
+            (None, _) => self.invalid(Kind::Identify, "unset_traits needs a user; call identify or set_user first"),
         }
     }
 
@@ -528,7 +635,7 @@ impl Client {
         if !unset.is_empty() {
             item["$unset"] = json!(unset);
         }
-        self.push(shared, Kind::Identify, item);
+        self.push(&shared, Kind::Identify, item);
     }
 
     // ---- scope ----
@@ -547,15 +654,13 @@ impl Client {
     }
 
     pub fn set_tag(&self, key: &str, value: impl Display) {
-        lock(&self.scope()).tags.insert(key.to_owned(), value.to_string());
+        let value = value.to_string();
+        lock(&self.scope()).tags.insert(key.to_owned(), value);
     }
 
     pub fn set_tags<K: Display, V: Display>(&self, tags: impl IntoIterator<Item = (K, V)>) {
-        let scope = self.scope();
-        let mut scope = lock(&scope);
-        for (k, v) in tags {
-            scope.tags.insert(k.to_string(), v.to_string());
-        }
+        let tags: Vec<(String, String)> = tags.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        lock(&self.scope()).tags.extend(tags);
     }
 
     /// Error context under `name`. Never added to events.
@@ -686,7 +791,8 @@ impl Client {
             Some((trace_id, parent, sampled)) => Trace { trace_id, sampled, remote_parent: Some(parent), spans },
             None => {
                 let trace_id = util::hex_id(16);
-                let rate = self.rate(self.inner.config.traces_sample_rate, "/traces_sample_rate");
+                let rate =
+                    self.rate(self.shared().as_deref(), self.inner.config.traces_sample_rate, "/traces_sample_rate");
                 Trace { sampled: util::sample_hash(&trace_id) < rate, trace_id, remote_parent: None, spans }
             }
         }
@@ -727,10 +833,10 @@ impl Client {
     }
 
     pub(crate) fn end_span(&self, span: SpanData) {
-        let Some(shared) = self.live() else { return };
-        if !span.sampled || !self.on("traces") {
+        if !span.sampled {
             return;
         }
+        let Some(shared) = self.live_for("traces") else { return };
         if span.trace.as_ref().is_some_and(|t| t.spans.fetch_add(1, Ordering::Relaxed) >= MAX_SPANS_PER_TRACE) {
             shared.record("queue_overflow", "span", 1);
             return;
@@ -740,14 +846,15 @@ impl Client {
             attributes.extend(self.identity_attributes());
         }
         if let Some(record) = hook(&self.inner.diag, &self.opts().before_send_span, record) {
-            self.push(shared, Kind::Span, record);
+            self.push(&shared, Kind::Span, record);
         }
     }
 
     fn identity_attributes(&self) -> Vec<Value> {
-        let scope = lock(&self.scope()).clone();
-        [("user.id", scope.user_id), ("session.id", scope.session_id), ("device.id", scope.device_id)]
+        let ids = self.read(|s| [s.user_id.clone(), s.session_id.clone(), s.device_id.clone()]);
+        ["user.id", "session.id", "device.id"]
             .into_iter()
+            .zip(ids)
             .filter_map(|(k, v)| Some(trace::attribute(k, &json!(v?))))
             .collect()
     }
@@ -791,12 +898,11 @@ impl Client {
                 "traceparent",
                 format!("00-{}-{}-{}", span.trace_id, span.span_id, if span.sampled { "01" } else { "00" }),
             ));
-            let scope = lock(&self.scope()).clone();
-            let baggage: Vec<String> =
-                [("tasalio.device_id", scope.device_id), ("tasalio.session_id", scope.session_id)]
-                    .into_iter()
-                    .filter_map(|(k, v)| Some(format!("{k}={}", util::percent_encode(&v?))))
-                    .collect();
+            let (device, session) = self.read(|s| (s.device_id.clone(), s.session_id.clone()));
+            let baggage: Vec<String> = [("tasalio.device_id", device), ("tasalio.session_id", session)]
+                .into_iter()
+                .filter_map(|(k, v)| Some(format!("{k}={}", util::percent_encode(&v?))))
+                .collect();
             if !baggage.is_empty() {
                 headers.push(("baggage", baggage.join(",")));
             }
@@ -868,10 +974,7 @@ impl Client {
         trace_id: Option<String>,
         span_id: Option<String>,
     ) {
-        let Some(shared) = self.live() else { return };
-        if !self.on("logs") {
-            return;
-        }
+        let Some(shared) = self.live_for("logs") else { return };
         let now = util::now_nanos().to_string();
         let mut list = trace::attributes(&attributes);
         if let Some(list) = list.as_array_mut() {
@@ -892,7 +995,7 @@ impl Client {
             record["spanId"] = json!(span_id);
         }
         if let Some(record) = hook(&self.inner.diag, &self.opts().before_send_log, record) {
-            self.push(shared, Kind::Log, record);
+            self.push(&shared, Kind::Log, record);
         }
     }
 
@@ -954,7 +1057,7 @@ impl Client {
             Some(shared) => {
                 shared.flush(timeout.unwrap_or(Duration::from_millis(self.opts().shutdown_timeout_ms)), false)
             }
-            None => self.inner.shared.as_ref().is_none_or(|s| !s.is_stopped()),
+            None => self.shared().is_none_or(|s| !s.is_stopped()),
         }
     }
 
@@ -965,7 +1068,7 @@ impl Client {
             return outcome;
         }
         let budget = timeout.unwrap_or(Duration::from_millis(self.opts().shutdown_timeout_ms));
-        let outcome = match &self.inner.shared {
+        let outcome = match self.shared() {
             Some(shared) if self.live().is_some() => shared.flush(budget, true),
             Some(shared) => {
                 shared.flush(Duration::ZERO, true);
@@ -975,6 +1078,55 @@ impl Client {
         };
         *closed = Some(outcome);
         outcome
+    }
+}
+
+/// Where an error's frames come from. Resolved only once the error is going to be sent.
+#[allow(dead_code)] // each variant has its feature
+pub(crate) enum Stack<'a> {
+    None,
+    /// Here, when `attach_stacktrace` is on.
+    Here,
+    Owned(Backtrace),
+    Borrowed(&'a Backtrace),
+    Text(String),
+}
+
+enum Frames {
+    Ready(Vec<Value>),
+    Trace(Backtrace),
+    Text(String),
+}
+
+impl Frames {
+    fn resolve(self, opts: &Options) -> Vec<Value> {
+        match self {
+            Frames::Ready(frames) => frames,
+            Frames::Trace(trace) => error::frames(&trace, opts),
+            Frames::Text(text) => error::parse(&text, opts),
+        }
+    }
+}
+
+/// An error on its way to [`Client::capture`].
+pub(crate) struct Captured<'a> {
+    pub exceptions: Vec<Value>,
+    pub stack: Stack<'a>,
+    /// Where it was raised (`file:line`), which tells repeats apart before any stack is taken.
+    pub at: String,
+    pub level: &'static str,
+    pub mechanism: &'static str,
+    pub synthetic: bool,
+}
+
+impl<'a> Captured<'a> {
+    pub(crate) fn new(exceptions: Vec<Value>, stack: Stack<'a>, mechanism: &'static str) -> Self {
+        Captured { exceptions, stack, at: String::new(), level: "error", mechanism, synthetic: false }
+    }
+
+    pub(crate) fn at(mut self, at: &std::panic::Location<'_>) -> Self {
+        self.at = format!("{}:{}", at.file(), at.line());
+        self
     }
 }
 
@@ -1153,16 +1305,13 @@ mod tests {
     fn every_request_names_the_sdk() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        let client = Client::new(Options {
-            key: Some("tsl_sk_test".into()),
-            host: Some("http://ingest.test".into()),
-            transport: Some(Arc::new(move |req: HttpRequest| {
+        let client = Client::new(Options::new().key("tsl_sk_test").host("http://ingest.test").transport(
+            move |req: HttpRequest| {
                 let agent = req.headers.iter().find(|h| h.0 == "User-Agent").map(|h| h.1.clone());
                 lock(&log).push((req.url, agent));
-                transport::HttpResponse { status: 202, ..Default::default() }
-            })),
-            ..Options::default()
-        });
+                crate::HttpResponse { status: 202, ..Default::default() }
+            },
+        ));
         client.track("signed_up", ());
         client.capture_message("boom", Level::Error);
         client.log(Level::Info, "hello", ());
@@ -1175,6 +1324,31 @@ mod tests {
         }
         let want = format!("tasalio-rust/{}", crate::VERSION);
         assert!(seen.iter().all(|(_, agent)| agent.as_deref() == Some(want.as_str())), "{seen:?}");
+    }
+
+    #[test]
+    fn stacks_only_when_asked() {
+        let stacks = |attach: bool| {
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let seen = errors.clone();
+            let client = Client::new(
+                Options::new().key("tsl_sk_test").host("http://ingest.test").attach_stacktrace(attach).transport(
+                    move |req: HttpRequest| {
+                        if req.url.ends_with("/v1/errors") {
+                            let body: Value = String::from_utf8_lossy(&req.body).parse().unwrap();
+                            lock(&seen).push(body["errors"][0]["exceptions"][0]["stack"].clone());
+                        }
+                        crate::HttpResponse { status: 202, ..Default::default() }
+                    },
+                ),
+            );
+            client.capture_error(&std::io::Error::other("boom"));
+            assert!(client.flush(Some(Duration::from_secs(5))));
+            let stack = lock(&errors).pop().unwrap();
+            stack.as_array().unwrap().len()
+        };
+        assert_eq!(stacks(false), 0);
+        assert!(stacks(true) > 0);
     }
 
     #[test]

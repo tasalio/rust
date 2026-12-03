@@ -8,6 +8,7 @@
 //! tracing::error!(error = &std::io::Error::other("disk full") as &dyn std::error::Error, "upload failed");
 //! ```
 
+use crate::client::{Captured, Stack};
 use crate::trace::{INTERNAL, SpanData};
 use crate::{CallOptions, Client, Level, error, util};
 use crate::{Map, Value, json};
@@ -65,12 +66,18 @@ impl Visit for Fields {
         self.put(field, json!(value));
     }
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.error.get_or_insert_with(|| error::exceptions(value, Vec::new()));
+        self.error.get_or_insert_with(|| error::exceptions(value));
         self.put(field, json!(util::truncate(&value.to_string(), 2048)));
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.put(field, json!(util::truncate(&format!("{value:?}"), 2048)));
     }
+}
+
+/// The SDK's own threads (hyper and reqwest log there) and the panic hook, which must not
+/// feed back into the SDK.
+fn ours() -> bool {
+    crate::scope::on_sdk_thread() || crate::scope::in_panic_hook()
 }
 
 fn level(level: &::tracing::Level) -> Level {
@@ -94,7 +101,7 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        if level(attrs.metadata().level()) < Level::Info {
+        if level(attrs.metadata().level()) < Level::Info || ours() {
             return;
         }
         let Some(span) = ctx.span(id) else { return };
@@ -104,14 +111,20 @@ where
             .skip(1)
             .find_map(|p| p.extensions().get::<SpanData>().map(|d| d.child(name.clone(), INTERNAL)));
         let mut data = parent.unwrap_or_else(|| self.client.begin_span(name, INTERNAL));
-        let mut fields = Fields::default();
-        attrs.record(&mut fields);
-        data.attributes = self.scrubbed(fields.attributes);
+        data.sampled &= self.client.live_for("traces").is_some();
+        if data.sampled {
+            let mut fields = Fields::default();
+            attrs.record(&mut fields);
+            data.attributes = self.scrubbed(fields.attributes);
+        }
         span.extensions_mut().insert(data);
     }
 
     fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
         let Some(span) = ctx.span(id) else { return };
+        if !span.extensions().get::<SpanData>().is_some_and(|d| d.sampled) {
+            return;
+        }
         let mut fields = Fields::default();
         values.record(&mut fields);
         let scrubbed = self.scrubbed(fields.attributes);
@@ -123,7 +136,7 @@ where
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
         let level = level(meta.level());
-        if level < Level::Info || meta.target().starts_with("tasalio") {
+        if level < Level::Info || meta.target().starts_with("tasalio") || ours() {
             return;
         }
         let mut fields = Fields::default();
@@ -143,12 +156,13 @@ where
         if level >= Level::Error {
             let exceptions = match (fields.error, fields.error_text) {
                 (Some(exceptions), _) => Some(exceptions),
-                (None, Some(text)) => Some(vec![error::exception(&error::type_from_debug(&text), &text, Vec::new())]),
+                (None, Some(text)) => Some(vec![error::exception(&error::type_from_debug(&text), &text)]),
                 _ => None,
             };
-            if let Some(mut exceptions) = exceptions {
-                exceptions[0]["stack"] = Value::Array(error::frames(&std::backtrace::Backtrace::force_capture()));
-                client.capture(exceptions, "error", "logger", false, &CallOptions::default());
+            if let Some(exceptions) = exceptions {
+                let mut error = Captured::new(exceptions, Stack::Here, "logger");
+                error.at = format!("{}:{}", meta.file().unwrap_or(meta.target()), meta.line().unwrap_or(0));
+                client.capture(error, &CallOptions::default());
             }
         }
     }

@@ -13,6 +13,7 @@
 //! # }
 //! ```
 
+use crate::client::{Captured, Stack};
 use crate::{CallOptions, Client, error};
 use actix_web::Error;
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready};
@@ -82,9 +83,8 @@ where
             unit.finish(Some(status.as_u16()));
             if let Some(e) = failure.filter(|_| status.is_server_error()) {
                 let call = CallOptions { handled: Some(false), ..CallOptions::default() };
-                let exception =
-                    error::exception(&error::type_from_debug(&format!("{e:?}")), &e.to_string(), Vec::new());
-                unit.run(|| client.capture(vec![exception], "error", "framework", false, &call));
+                let exception = error::exception(&error::type_from_debug(&format!("{e:?}")), &e.to_string());
+                unit.run(|| client.capture(Captured::new(vec![exception], Stack::None, "framework"), &call));
             }
             result
         })

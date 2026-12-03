@@ -1,0 +1,75 @@
+//! The app never feels the ingest: down, slow, 500, 429, 413, reset or garbage, its responses keep
+//! their status codes and its latency stays close to a run without the SDK.
+
+mod common;
+
+use axum::http::{Request, Response, StatusCode};
+use common::{Mode, Stub};
+use std::convert::Infallible;
+use std::time::{Duration, Instant};
+use tasalio::{Client, Level, Options};
+use tower::{Layer, Service, ServiceExt};
+
+const REQUESTS: usize = 300;
+
+async fn handler(req: Request<()>) -> Result<Response<()>, Infallible> {
+    let client = tasalio::client();
+    client.track("page_viewed", tasalio::json!({ "path": req.uri().path() }));
+    client.log(Level::Info, "handled", ());
+    let status = if req.uri().path() == "/fail" {
+        client.capture_message("handler failed", Level::Error);
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+    Ok(Response::builder().status(status).body(()).unwrap())
+}
+
+/// Sends the requests through `service`: their statuses and the time they took.
+async fn drive<S>(mut service: S) -> (Vec<u16>, Duration)
+where
+    S: Service<Request<()>, Response = Response<()>, Error = Infallible>,
+{
+    let started = Instant::now();
+    let mut statuses = Vec::new();
+    for i in 0..REQUESTS {
+        let path = if i % 10 == 0 { "/fail" } else { "/ok" };
+        let response = service.ready().await.unwrap().call(Request::get(path).body(()).unwrap()).await.unwrap();
+        statuses.push(response.status().as_u16());
+    }
+    (statuses, started.elapsed())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_app_never_feels_the_ingest() {
+    let (want, baseline) = drive(tower::service_fn(handler)).await;
+    for mode in
+        [Mode::Down, Mode::Slow, Mode::Status(500), Mode::Status(429), Mode::Status(413), Mode::Reset, Mode::Garbage]
+    {
+        let stub = Stub::start(mode);
+        let client = Client::new(
+            Options::new().key("tsl_sk_test").host(&stub.url).flush_at(10).flush_interval_ms(50).logger(|_, _| {}),
+        );
+        let layer = tasalio::tower::TasalioLayer::new(&client);
+        let (got, took) = drive(layer.layer(tower::service_fn(handler))).await;
+        assert_eq!(got, want, "{mode:?}: the app's statuses changed");
+        assert!(
+            took < baseline * 3 + Duration::from_millis(500),
+            "{mode:?}: {took:?} with the SDK, {baseline:?} without"
+        );
+        let started = Instant::now();
+        assert!(!client.close(Some(Duration::from_millis(500))), "{mode:?}: close reported success");
+        assert!(started.elapsed() < Duration::from_secs(1), "{mode:?}: close took {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn a_full_queue_drops_the_oldest_and_never_blocks() {
+    let stub = Stub::start(Mode::Slow);
+    let client = Client::new(Options::new().key("tsl_sk_test").host(&stub.url).max_queue_size(100).logger(|_, _| {}));
+    let started = Instant::now();
+    for i in 0..10_000 {
+        client.track("tick", tasalio::json!({ "i": i, "blob": "x".repeat(200) }));
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "10k tracks took {:?}", started.elapsed());
+}

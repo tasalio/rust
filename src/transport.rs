@@ -4,12 +4,14 @@ use crate::Value;
 use crate::options::{Diag, Level, Transport};
 use crate::util;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// One HTTP request the SDK wants made.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HttpRequest {
     pub method: &'static str,
     pub url: String,
@@ -36,23 +38,49 @@ impl HttpResponse {
 /// `tasalio-rust/<version>`, on every request this crate makes.
 pub(crate) const USER_AGENT: &str = concat!("tasalio-rust/", env!("CARGO_PKG_VERSION"));
 
-/// Sends with reqwest's blocking client, built on the sender thread at the first request.
+/// Set when reqwest answered an `https` URL with "scheme is not http": it was built without TLS.
+static NO_TLS: AtomicBool = AtomicBool::new(false);
+
+/// Sends with reqwest's blocking client (yours, when `make` is given), built on the sender
+/// thread at the first request and again in a forked child.
 #[cfg(feature = "reqwest")]
-pub(crate) fn default_transport() -> Option<Transport> {
+pub(crate) fn reqwest_transport(make: Option<crate::options::ReqwestClient>, diag: Arc<Diag>) -> Transport {
     use std::io::Read;
-    let client = std::sync::OnceLock::new();
-    Some(Arc::new(move |req: HttpRequest| {
-        let client = client.get_or_init(|| {
-            ::reqwest::blocking::Client::builder()
-                .redirect(::reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_else(|_| ::reqwest::blocking::Client::new())
+    let client = Mutex::new(None);
+    Arc::new(move |req: HttpRequest| {
+        let client = util::per_process(&client, || {
+            let built = match &make {
+                Some(make) => make(),
+                None => ::reqwest::blocking::Client::builder().redirect(::reqwest::redirect::Policy::none()).build(),
+            };
+            built
+                .inspect_err(|e| {
+                    diag.log(
+                        Level::Error,
+                        "reqwest_client",
+                        &format!("could not build the reqwest client ({e}); nothing is sent"),
+                    )
+                })
+                .ok()
         });
+        let Some(client) = client else { return HttpResponse::default() };
         let mut builder = if req.method == "GET" { client.get(&req.url) } else { client.post(&req.url).body(req.body) };
         for (k, v) in &req.headers {
             builder = builder.header(*k, v);
         }
-        let Ok(resp) = builder.timeout(req.timeout).send() else { return HttpResponse::default() };
+        let resp = match builder.timeout(req.timeout).send() {
+            Ok(resp) => resp,
+            Err(e) => {
+                let mut source: Option<&dyn std::error::Error> = Some(&e);
+                while let Some(err) = source {
+                    if err.to_string().contains("scheme is not http") && req.url.starts_with("https:") {
+                        NO_TLS.store(true, Ordering::Relaxed);
+                    }
+                    source = err.source();
+                }
+                return HttpResponse::default();
+            }
+        };
         let status = resp.status().as_u16();
         let headers = resp
             .headers()
@@ -64,12 +92,7 @@ pub(crate) fn default_transport() -> Option<Transport> {
             return HttpResponse::default();
         }
         HttpResponse { status, headers, body }
-    }))
-}
-
-#[cfg(not(feature = "reqwest"))]
-pub(crate) fn default_transport() -> Option<Transport> {
-    None
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -114,11 +137,15 @@ const MONTHLY_HOLD: u64 = 21_600;
 const MAX_ATTEMPTS: u32 = 10;
 const MAX_NETWORK_ATTEMPTS: u32 = 3;
 
+/// Work left for the sender thread: stack resolution and `before_send`. `None` drops the record.
+pub(crate) type Later = Box<dyn FnOnce() -> Option<String> + Send>;
+
 struct Entry {
     seq: u64,
     kind: Kind,
     json: String,
     attempts: u32,
+    later: Option<Later>,
 }
 
 struct Flush {
@@ -133,6 +160,8 @@ struct State {
     queues: [VecDeque<Entry>; 4],
     pings: VecDeque<HttpRequest>,
     next_seq: u64,
+    /// The lowest seq of the chunk being sent, which is out of its queue meanwhile.
+    sending: Option<u64>,
     reports: BTreeMap<(&'static str, &'static str), u64>,
     flushes: Vec<Flush>,
     holds: HashMap<&'static str, (Instant, u32)>,
@@ -147,11 +176,12 @@ impl State {
         CATEGORIES[endpoint].iter().any(|c| self.holds.get(c).is_some_and(|(until, _)| *until > now))
     }
 
+    /// Holds the categories; an active longer hold is kept.
     fn hold(&mut self, categories: &[&'static str], seconds: u64, floor: bool) {
         for category in categories {
-            let strikes = self.holds.get(category).map_or(0, |h| h.1) + 1;
+            let (until, strikes) = self.holds.get(category).copied().unwrap_or((Instant::now(), 0));
             let server = Duration::from_secs(seconds.min(MONTHLY_HOLD));
-            let local = schedule(strikes);
+            let local = schedule(strikes + 1);
             let wait = if floor {
                 server.max(local)
             } else if seconds > 0 {
@@ -159,29 +189,24 @@ impl State {
             } else {
                 local
             };
-            self.holds.insert(category, (Instant::now() + wait, strikes));
+            self.holds.insert(category, (until.max(Instant::now() + wait), strikes + 1));
         }
     }
 
-    /// A record left the queue without being stored: every flush that answers for it fails.
-    fn fail(&mut self, seq: u64) {
-        for flush in self.flushes.iter_mut().filter(|f| (f.lower..f.upto).contains(&seq)) {
-            flush.failed = true;
+    /// Records that left without being stored: counted, and every flush that answers for them fails.
+    fn discard(&mut self, entries: impl IntoIterator<Item = Entry>, reason: &'static str) {
+        for entry in entries {
+            self.record(reason, entry.kind.category(), 1);
+            for flush in self.flushes.iter_mut().filter(|f| (f.lower..f.upto).contains(&entry.seq)) {
+                flush.failed = true;
+            }
         }
     }
 
-    fn remove(&mut self, endpoint: usize, seqs: &[u64]) {
-        self.queues[endpoint].retain(|e| !seqs.contains(&e.seq));
-    }
-
-    fn discard(&mut self, endpoint: usize, seqs: &[u64], reason: &'static str) {
-        let gone: Vec<(u64, Kind)> =
-            self.queues[endpoint].iter().filter(|e| seqs.contains(&e.seq)).map(|e| (e.seq, e.kind)).collect();
-        for (seq, kind) in gone {
-            self.record(reason, kind.category(), 1);
-            self.fail(seq);
+    fn requeue(&mut self, endpoint: usize, chunk: Vec<Entry>) {
+        for entry in chunk.into_iter().rev() {
+            self.queues[endpoint].push_front(entry);
         }
-        self.remove(endpoint, seqs);
     }
 
     fn record(&mut self, reason: &'static str, category: &'static str, quantity: u64) {
@@ -197,6 +222,7 @@ fn schedule(strikes: u32) -> Duration {
     Duration::from_millis((raw * (0.5 + util::random_f64())).max(1500.0) as u64)
 }
 
+#[derive(Clone)]
 pub(crate) struct Sender {
     pub(crate) host: String,
     pub(crate) key: String,
@@ -224,12 +250,15 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts the sender thread. `fetch_config` runs first on it, so `init` never waits.
-    pub(crate) fn start(cfg: Sender, fetch_config: bool) -> Arc<Shared> {
-        let shared =
-            Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), cfg, remote: Default::default() });
+    /// Starts the sender thread. Remote config is fetched first on it, so `init` never waits;
+    /// a forked child passes the parent's instead.
+    pub(crate) fn start(cfg: Sender, remote: Option<Option<Value>>) -> Arc<Shared> {
+        let fetch_config = remote.is_none();
+        let remote = std::sync::RwLock::new(remote.flatten());
+        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), cfg, remote });
         let worker = Arc::clone(&shared);
         let spawned = std::thread::Builder::new().name("tasalio-sender".into()).spawn(move || {
+            crate::scope::mark_sdk_thread();
             if fetch_config {
                 worker.fetch_config();
             }
@@ -249,6 +278,15 @@ impl Shared {
 
     /// Queues one serialised record. False when the sender has stopped or is closing.
     pub(crate) fn push(&self, kind: Kind, json: String) -> bool {
+        self.enqueue(kind, json, None)
+    }
+
+    /// Queues a record the sender thread finishes before sending it.
+    pub(crate) fn push_later(&self, kind: Kind, later: Later) -> bool {
+        self.enqueue(kind, String::new(), Some(later))
+    }
+
+    fn enqueue(&self, kind: Kind, json: String, later: Option<Later>) -> bool {
         let mut st = self.lock();
         if st.stopped || st.closing {
             return false;
@@ -256,11 +294,10 @@ impl Shared {
         let endpoint = kind.endpoint();
         let seq = st.next_seq;
         st.next_seq += 1;
-        st.queues[endpoint].push_back(Entry { seq, kind, json, attempts: 0 });
+        st.queues[endpoint].push_back(Entry { seq, kind, json, attempts: 0, later });
         while st.queues[endpoint].len() > self.cfg.max_queue {
             let Some(old) = st.queues[endpoint].pop_front() else { break };
-            st.record("queue_overflow", old.kind.category(), 1);
-            st.fail(old.seq);
+            st.discard([old], "queue_overflow");
         }
         if st.queues[endpoint].len() >= self.cfg.flush_at {
             self.wake.notify_one();
@@ -289,7 +326,8 @@ impl Shared {
                 return !st.stopped && st.queues.iter().all(VecDeque::is_empty);
             }
             let upto = st.next_seq;
-            let lower = st.queues.iter().filter_map(|q| q.front().map(|e| e.seq)).min().unwrap_or(upto);
+            let lower =
+                st.queues.iter().filter_map(|q| q.front().map(|e| e.seq)).chain(st.sending).min().unwrap_or(upto);
             st.flushes.push(Flush { lower, upto, failed: false, reply: tx });
             st.closing |= close;
             self.wake.notify_one();
@@ -315,6 +353,8 @@ impl Shared {
                 }
                 (st.flushes.len(), std::mem::take(&mut st.pings), st.closing, st.next_seq)
             };
+            self.cfg.diag.write_later();
+            self.finish_later();
             for ping in pings {
                 self.send_ping(ping);
             }
@@ -335,10 +375,9 @@ impl Shared {
                 let _ = flush.reply.try_send(!flush.failed && !pending && !st.stopped);
             }
             if st.closing {
-                let left: Vec<(usize, Vec<u64>)> =
-                    (0..4).map(|i| (i, st.queues[i].iter().map(|e| e.seq).collect())).collect();
-                for (endpoint, seqs) in left {
-                    st.discard(endpoint, &seqs, "send_error");
+                for endpoint in 0..4 {
+                    let left = std::mem::take(&mut st.queues[endpoint]);
+                    st.discard(left, "send_error");
                 }
                 for flush in std::mem::take(&mut st.flushes) {
                     let _ = flush.reply.try_send(!flush.failed && !st.stopped);
@@ -349,39 +388,55 @@ impl Shared {
         }
     }
 
+    /// Runs the work queued with [`push_later`](Self::push_later), outside the lock.
+    fn finish_later(&self) {
+        let jobs: Vec<(u64, Later)> =
+            self.lock().queues[ERRORS].iter_mut().filter_map(|e| Some((e.seq, e.later.take()?))).collect();
+        for (seq, job) in jobs {
+            let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok().flatten();
+            let mut st = self.lock();
+            let queue = &mut st.queues[ERRORS];
+            match json {
+                Some(json) => queue.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.json = json.clone()),
+                None => queue.retain(|e| e.seq != seq),
+            }
+        }
+    }
+
     /// Sends what is queued for one endpoint below `bound`. True when a request was made.
     fn drain(&self, endpoint: usize, bound: u64) -> bool {
         let mut limit = MAX_ITEMS[endpoint];
         let mut sent = false;
         loop {
-            let chunk: Vec<(u64, Kind, String)> = {
-                let st = self.lock();
+            let chunk: Vec<Entry> = {
+                let mut st = self.lock();
                 if st.stopped || st.held(endpoint) {
                     break;
                 }
-                let mut bytes = 0;
-                st.queues[endpoint]
-                    .iter()
-                    .filter(|e| e.seq < bound)
-                    .take(limit)
-                    .take_while(|e| {
-                        bytes += e.json.len() + 1;
-                        bytes <= MAX_BODY_BYTES || bytes == e.json.len() + 1
-                    })
-                    .map(|e| (e.seq, e.kind, e.json.clone()))
-                    .collect()
+                let (mut chunk, mut bytes) = (Vec::new(), 0);
+                while let Some(e) = st.queues[endpoint].front() {
+                    let size = e.json.len() + 1;
+                    if e.seq >= bound || e.later.is_some() || chunk.len() == limit {
+                        break;
+                    }
+                    if !chunk.is_empty() && bytes + size > MAX_BODY_BYTES {
+                        break;
+                    }
+                    bytes += size;
+                    chunk.extend(st.queues[endpoint].pop_front());
+                }
+                st.sending = chunk.first().map(|e| e.seq);
+                chunk
             };
             if chunk.is_empty() {
                 break;
             }
             sent = true;
-            match self.send_chunk(endpoint, &chunk) {
+            let outcome = self.send_chunk(endpoint, chunk);
+            self.lock().sending = None;
+            match outcome {
                 Outcome::Done => limit = MAX_ITEMS[endpoint],
-                Outcome::Split if chunk.len() == 1 => {
-                    self.lock().discard(endpoint, &[chunk[0].0], "invalid");
-                    self.cfg.diag.log(Level::Warn, "too_large", "dropped one record the server refused as too large");
-                }
-                Outcome::Split => limit = (chunk.len() / 2).max(1),
+                Outcome::Split(n) => limit = n,
                 Outcome::Stop => break,
             }
         }
@@ -413,13 +468,9 @@ impl Shared {
     }
 
     #[allow(clippy::type_complexity)]
-    fn body(
-        &self,
-        endpoint: usize,
-        chunk: &[(u64, Kind, String)],
-    ) -> (String, Vec<((&'static str, &'static str), u64)>) {
+    fn body(&self, endpoint: usize, chunk: &[Entry]) -> (String, Vec<((&'static str, &'static str), u64)>) {
         let join = |kinds: &[Kind]| {
-            chunk.iter().filter(|c| kinds.contains(&c.1)).map(|c| c.2.as_str()).collect::<Vec<_>>().join(",")
+            chunk.iter().filter(|c| kinds.contains(&c.kind)).map(|c| c.json.as_str()).collect::<Vec<_>>().join(",")
         };
         let resource = &self.cfg.resource;
         let scope = format!(r#"{{"name":"tasalio-rust","version":"{}"}}"#, crate::VERSION);
@@ -485,12 +536,34 @@ impl Shared {
             HttpResponse::default()
         });
         self.cfg.diag.debug(&format!("ingest answered {}", response.status));
+        if response.status == 0 && NO_TLS.load(Ordering::Relaxed) {
+            self.stop(
+                true,
+                "reqwest was built without TLS, so the https ingest cannot be reached: turn on one of reqwest's TLS features (`default-tls`, `rustls` or `native-tls`), or use the hyper feature with a TLS connector; nothing will be sent",
+            );
+        }
         response
     }
 
-    fn send_chunk(&self, endpoint: usize, chunk: &[(u64, Kind, String)]) -> Outcome {
-        let seqs: Vec<u64> = chunk.iter().map(|c| c.0).collect();
-        let (body, taken) = self.body(endpoint, chunk);
+    /// Stops sending for good, after a refused key, a redirect or a missing TLS backend.
+    fn stop(&self, discard: bool, message: &str) {
+        let mut st = self.lock();
+        if st.stopped {
+            return;
+        }
+        st.stopped = true;
+        if discard {
+            for endpoint in 0..4 {
+                let all = std::mem::take(&mut st.queues[endpoint]);
+                st.discard(all, "send_error");
+            }
+        }
+        drop(st);
+        self.cfg.diag.log(Level::Error, "shutdown", message);
+    }
+
+    fn send_chunk(&self, endpoint: usize, mut chunk: Vec<Entry>) -> Outcome {
+        let (body, taken) = self.body(endpoint, &chunk);
         let mut inline_retries = 0;
         let diag = &self.cfg.diag;
         loop {
@@ -503,10 +576,8 @@ impl Shared {
                     for category in CATEGORIES[endpoint] {
                         st.holds.remove(category);
                     }
-                    for seq in rejected(endpoint, chunk, &json) {
-                        st.discard(endpoint, &[seq], "invalid");
-                    }
-                    st.remove(endpoint, &seqs);
+                    let refused = rejected(endpoint, &chunk, &json);
+                    st.discard(chunk.into_iter().filter(|e| refused.contains(&e.seq)), "invalid");
                     drop(st);
                     self.commit(&taken);
                     for line in diagnostics(&json) {
@@ -515,27 +586,37 @@ impl Shared {
                     return Outcome::Done;
                 }
                 Decision::Shutdown(code) => {
-                    st.stopped = true;
-                    if code != "redirect" {
-                        for endpoint in 0..4 {
-                            let all: Vec<u64> = st.queues[endpoint].iter().map(|e| e.seq).collect();
-                            st.discard(endpoint, &all, "send_error");
-                        }
+                    let redirect = code == "redirect";
+                    if redirect {
+                        st.requeue(endpoint, chunk);
+                    } else {
+                        st.discard(chunk, "send_error");
                     }
                     drop(st);
-                    let message = if code == "redirect" {
+                    let message = if redirect {
                         format!(
                             "the ingest host answered with a redirect ({status}); it was not followed, and nothing more will be sent. Point host at the ingest address itself"
                         )
                     } else {
                         format!("the key was refused ({status} {code}); nothing more will be sent")
                     };
-                    diag.log(Level::Error, "shutdown", &message);
+                    self.stop(!redirect, &message);
                     return Outcome::Stop;
                 }
-                Decision::Split => return Outcome::Split,
+                Decision::Split if chunk.len() == 1 => {
+                    st.discard(chunk, "invalid");
+                    drop(st);
+                    diag.log(Level::Warn, "too_large", "dropped one record the server refused as too large");
+                    return Outcome::Done;
+                }
+                Decision::Split => {
+                    let half = (chunk.len() / 2).max(1);
+                    st.requeue(endpoint, chunk);
+                    return Outcome::Split(half);
+                }
                 Decision::Hold { wait, categories, billing } => {
                     st.hold(&categories, wait, false);
+                    st.requeue(endpoint, chunk);
                     drop(st);
                     if billing {
                         diag.log(
@@ -549,7 +630,7 @@ impl Shared {
                     return Outcome::Stop;
                 }
                 Decision::Retry(wait) => {
-                    if endpoint >= LOGS && inline_retries < 2 {
+                    if endpoint >= LOGS && inline_retries < 2 && !st.stopped {
                         inline_retries += 1;
                         drop(st);
                         let pause = Duration::from_millis(200 << inline_retries).max(Duration::from_secs(wait));
@@ -557,34 +638,36 @@ impl Shared {
                         continue;
                     }
                     let mut attempts = 0;
-                    for entry in st.queues[endpoint].iter_mut().filter(|e| seqs.contains(&e.seq)) {
+                    for entry in &mut chunk {
                         entry.attempts += 1;
                         attempts = attempts.max(entry.attempts);
                     }
                     let budget = if status == 0 { MAX_NETWORK_ATTEMPTS } else { MAX_ATTEMPTS };
                     if attempts >= budget {
-                        st.discard(endpoint, &seqs, "send_error");
+                        let n = chunk.len();
+                        st.discard(chunk, "send_error");
                         drop(st);
                         diag.log(
                             Level::Warn,
                             "gave_up",
-                            &format!("{} record(s) dropped after {attempts} failed attempts ({status})", seqs.len()),
+                            &format!("{n} record(s) dropped after {attempts} failed attempts ({status})"),
                         );
                         return Outcome::Done;
                     }
                     st.hold(CATEGORIES[endpoint], wait, true);
+                    st.requeue(endpoint, chunk);
                     return Outcome::Stop;
                 }
                 Decision::Refuse(code) => {
-                    st.discard(endpoint, &seqs, "invalid");
+                    let n = chunk.len();
+                    st.discard(chunk, "invalid");
                     drop(st);
                     diag.log(
                         Level::Warn,
                         "refused",
                         &format!(
-                            "the server refused a {} request ({status} {code}); {} record(s) dropped",
-                            PATHS[endpoint],
-                            seqs.len()
+                            "the server refused a {} request ({status} {code}); {n} record(s) dropped",
+                            PATHS[endpoint]
                         ),
                     );
                     return Outcome::Done;
@@ -619,7 +702,8 @@ impl Shared {
 
 enum Outcome {
     Done,
-    Split,
+    /// Send at most this many at once.
+    Split(usize),
     Stop,
 }
 
@@ -671,7 +755,7 @@ fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
 
 /// Records a 2xx refused one by one: `errors[].index` counts positions in `batch` (identify
 /// entries are reported apart) or in `errors`. OTLP reports only a count, charged to the chunk's tail.
-fn rejected(endpoint: usize, chunk: &[(u64, Kind, String)], body: &Value) -> Vec<u64> {
+fn rejected(endpoint: usize, chunk: &[Entry], body: &Value) -> Vec<u64> {
     if endpoint >= LOGS {
         let partial = &body["partialSuccess"];
         let n = partial["rejectedLogRecords"]
@@ -679,9 +763,9 @@ fn rejected(endpoint: usize, chunk: &[(u64, Kind, String)], body: &Value) -> Vec
             .or(partial["rejectedSpans"].as_u64())
             .or_else(|| partial["rejectedLogRecords"].as_str().or(partial["rejectedSpans"].as_str())?.parse().ok())
             .unwrap_or(0) as usize;
-        return chunk.iter().rev().take(n).map(|c| c.0).collect();
+        return chunk.iter().rev().take(n).map(|c| c.seq).collect();
     }
-    let positional: Vec<u64> = chunk.iter().filter(|c| c.1 != Kind::Identify).map(|c| c.0).collect();
+    let positional: Vec<u64> = chunk.iter().filter(|c| c.kind != Kind::Identify).map(|c| c.seq).collect();
     body["errors"]
         .as_array()
         .map(|list| list.iter().filter_map(|e| positional.get(e["index"].as_u64()? as usize).copied()).collect())
@@ -722,6 +806,16 @@ fn rate_limit_categories(header: Option<&str>) -> (u64, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_hold_keeps_the_longer_one() {
+        let mut state = State::default();
+        state.hold(&["event"], 600, false);
+        let until = state.holds["event"].0;
+        state.hold(&["event"], 1, false);
+        assert_eq!(state.holds["event"].0, until);
+        assert!(state.held(BATCH));
+    }
 
     #[test]
     fn schedule_grows_and_caps() {
@@ -810,7 +904,7 @@ mod tests {
     #[test]
     fn reqwest_sends() {
         let (url, server) = serve_once();
-        let response = default_transport().unwrap()(request(url));
+        let response = reqwest_transport(None, Arc::new(Diag::new(None, false)))(request(url));
         assert_eq!((response.status, response.body), (202, b"{}".to_vec()));
         assert!(server.join().unwrap().to_lowercase().contains("user-agent: tasalio-rust/"));
     }

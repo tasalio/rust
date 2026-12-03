@@ -23,10 +23,11 @@ pub mod tracing;
 
 pub use client::{CallOptions, CheckIn, Client, Outgoing};
 pub use json::{Map, ParseError, ToJson, Value};
-pub use options::{Hook, Level, Logger, Options, Transport};
+pub use options::{Level, Options};
 pub use scope::ScopeFuture;
 pub use transport::{HttpRequest, HttpResponse};
 
+use client::{Captured, Stack};
 use std::future::Future;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,15 +77,15 @@ pub fn init(options: Options) -> Guard {
 /// The client of the current unit of work, else the global one. Before [`init`] it returns an
 /// inert client and warns once.
 pub fn client() -> Client {
-    if let Some(entry) = scope::current().pop() {
-        return entry.client;
+    if let Some(client) = scope::last_client() {
+        return client;
     }
     if let Some(client) = GLOBAL.get() {
         return client.clone();
     }
     static WARNED: AtomicBool = AtomicBool::new(false);
     static INERT: OnceLock<Client> = OnceLock::new();
-    let inert = INERT.get_or_init(|| Client::new(Options { enabled: Some(false), ..Options::default() }));
+    let inert = INERT.get_or_init(|| Client::new(Options::new().enabled(false)));
     if !WARNED.swap(true, Ordering::Relaxed) {
         options::Diag::new(None, false).log(
             Level::Warn,
@@ -121,28 +122,31 @@ pub fn install_panic_hook() {
     });
 }
 
+/// Reports the panic to each client, then flushes within `shutdown_timeout_ms`, as the process
+/// may be about to die. Panics on the SDK's own threads are not the app's and are skipped. The
+/// stack is resolved, and `before_send` and the SDK's log lines run, on the sender thread.
 fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
-    thread_local!(static INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if INSIDE.try_with(|i| i.replace(true)).unwrap_or(true) {
+    if scope::on_sdk_thread() || scope::set_panic_hook(true) {
         return;
     }
     let message = error::panic_message(info.payload());
-    let mut frames = error::frames(&std::backtrace::Backtrace::force_capture());
-    if frames.is_empty() {
-        if let Some(at) = info.location() {
-            frames.push(crate::json!({ "file": at.file(), "line": at.line(), "col": at.column().saturating_sub(1), "in_app": true }));
-        }
-    }
     let mut clients: Vec<Client> = scope::current().into_iter().map(|e| e.client).collect();
     if clients.is_empty() {
         clients.extend(GLOBAL.get().cloned());
     }
     let call = CallOptions { handled: Some(false), ..CallOptions::default() };
     for client in clients {
-        client.capture(vec![error::exception("panic", &message, frames.clone())], "fatal", "panic", false, &call);
-        if cfg!(panic = "abort") {
-            client.flush(None);
+        let mut exception = error::exception("panic", &message);
+        let mut error = Captured::new(Vec::new(), Stack::Owned(std::backtrace::Backtrace::force_capture()), "panic");
+        if let Some(at) = info.location() {
+            exception["stack"] =
+                json!([{ "file": at.file(), "line": at.line(), "col": at.column().saturating_sub(1), "in_app": true }]);
+            error = error.at(at);
         }
+        error.exceptions.push(exception);
+        error.level = "fatal";
+        client.capture(error, &call);
+        client.flush(None);
     }
-    let _ = INSIDE.try_with(|i| i.set(false));
+    scope::set_panic_hook(false);
 }

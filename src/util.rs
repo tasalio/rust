@@ -57,6 +57,69 @@ const REDACTED: [&str; 26] = [
     "iban",
 ];
 
+#[cfg(any(feature = "reqwest", feature = "hyper"))]
+/// The value made in this process; a forked child makes its own. The parent's is leaked in the
+/// child, since its threads did not survive the fork.
+pub(crate) fn per_process<T: Clone>(
+    slot: &std::sync::Mutex<Option<(u32, T)>>,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = std::process::id();
+    match slot.as_ref() {
+        Some((made_in, value)) if *made_in == pid => Some(value.clone()),
+        _ => {
+            let value = make()?;
+            std::mem::forget(slot.replace((pid, value.clone())));
+            Some(value)
+        }
+    }
+}
+
+/// OpenTelemetry's `os.type`.
+pub(crate) fn os_type() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+/// The name the server files errors and events under, as browsers name it.
+pub(crate) fn os_name() -> &'static str {
+    match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "android" => "Android",
+        "ios" => "iOS",
+        "freebsd" => "FreeBSD",
+        other => other,
+    }
+}
+
+/// The kernel release on Linux, the product version on macOS; `None` elsewhere.
+pub(crate) fn os_version() -> Option<String> {
+    let version = if cfg!(target_os = "macos") {
+        let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+        let rest = plist.split_once("<key>ProductVersion</key>")?.1;
+        rest.split_once("<string>")?.1.split_once("</string>")?.0.to_owned()
+    } else {
+        std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?
+    };
+    Some(version.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// OpenTelemetry's `host.arch`.
+pub(crate) fn host_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "x86",
+        "arm" => "arm32",
+        other => other,
+    }
+}
+
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }

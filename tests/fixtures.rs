@@ -59,8 +59,8 @@ fn http_date(secs_from_now: u64) -> String {
     format!("Mon, {d:02} {} {y} {:02}:{:02}:{:02} GMT", months[m as usize - 1], rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-fn transport(wire: Arc<Wire>) -> tasalio::Transport {
-    Arc::new(move |req: HttpRequest| {
+fn transport(wire: Arc<Wire>) -> impl Fn(HttpRequest) -> HttpResponse + Send + Sync + 'static {
+    move |req: HttpRequest| {
         if wire.unreachable.load(Ordering::Relaxed) {
             std::thread::sleep(req.timeout);
             return HttpResponse::default();
@@ -98,7 +98,7 @@ fn transport(wire: Arc<Wire>) -> tasalio::Transport {
         }
         let n = body["batch"].as_array().map_or(0, Vec::len) + body["errors"].as_array().map_or(0, Vec::len);
         respond(202, &json!({"received": n, "rejected": 0, "errors": []}), &Value::Null)
-    })
+    }
 }
 
 /// Arguments that convert the hostile way: an accessor that fails, values JSON has no form for.
@@ -187,13 +187,20 @@ fn error_arg(v: &Value) -> Failure {
 }
 
 fn call_options(v: &Value) -> CallOptions {
-    CallOptions {
-        user_id: v["userId"].as_str().map(str::to_owned),
-        device_id: v["deviceId"].as_str().map(str::to_owned),
-        handled: v["handled"].as_bool(),
-        context: v.get("context").map(|c| data(c).to_json()),
-        ..CallOptions::default()
+    let mut call = CallOptions::new();
+    if let Some(id) = v["userId"].as_str() {
+        call = call.user_id(id);
     }
+    if let Some(id) = v["deviceId"].as_str() {
+        call = call.device_id(id);
+    }
+    if let Some(handled) = v["handled"].as_bool() {
+        call = call.handled(handled);
+    }
+    if let Some(context) = v.get("context") {
+        call = call.context(data(context));
+    }
+    call
 }
 
 #[derive(Clone)]
@@ -484,14 +491,12 @@ async fn request(env: &Env, client: &Client, step: &Value, throws: bool, spec: &
 fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, String> {
     let given = &case["options"];
     let logged = wire.clone();
-    let mut o = Options {
-        key: Some("tsl_sk_test".into()),
-        host: Some("http://ingest.test".into()),
-        flush_interval_ms: 60_000,
-        transport: Some(transport(wire.clone())),
-        logger: Some(Arc::new(move |level, _message: &str| logged.logged.lock().unwrap().push(level))),
-        ..Options::default()
-    };
+    let mut o = Options::new()
+        .key("tsl_sk_test")
+        .host("http://ingest.test")
+        .flush_interval_ms(60_000)
+        .transport(transport(wire.clone()))
+        .logger(move |level, _message: &str| logged.logged.lock().unwrap().push(level));
     if script {
         *wire.script.lock().unwrap() = case["respond"].as_array().cloned().unwrap_or_default();
         if !case["config"].is_null() || !case["configStatus"].is_null() {
@@ -503,46 +508,47 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
     }
     for (key, value) in given.as_object().into_iter().flatten() {
         let all_throw = value == "allThrow";
-        match key.as_str() {
-            "release" => o.release = value.as_str().map(str::to_owned),
-            "environment" => o.environment = value.as_str().map(str::to_owned),
-            "service" => o.service = value.as_str().map(str::to_owned),
-            "enabled" => o.enabled = value.as_bool(),
-            "key" => o.key = value.as_str().map(str::to_owned),
-            "traces" => o.traces = value.as_bool().unwrap(),
-            "tracesSampleRate" => o.traces_sample_rate = value.as_f64(),
-            "eventSampleRate" => o.event_sample_rate = value.as_f64(),
-            "shutdownTimeoutMs" => o.shutdown_timeout_ms = value.as_u64().unwrap(),
-            "tracePropagationTargets" => {
-                o.trace_propagation_targets = value.as_array().unwrap().iter().map(text).collect()
-            }
-            "ignoreErrors" => o.ignore_errors = vec![String::new()],
-            "redactedKeys" => o.redacted_keys = vec![String::new()],
+        let string = || value.as_str().unwrap_or_default().to_owned();
+        o = match key.as_str() {
+            "release" => o.release(string()),
+            "environment" => o.environment(string()),
+            "service" => o.service(string()),
+            "enabled" => o.enabled(value.as_bool().unwrap()),
+            "key" => o.key(string()),
+            "traces" => o.traces(value.as_bool().unwrap()),
+            "tracesSampleRate" => o.traces_sample_rate(value.as_f64().unwrap()),
+            "eventSampleRate" => o.event_sample_rate(value.as_f64().unwrap()),
+            "shutdownTimeoutMs" => o.shutdown_timeout_ms(value.as_u64().unwrap()),
+            "tracePropagationTargets" => o.trace_propagation_targets(value.as_array().unwrap().iter().map(text)),
+            "ignoreErrors" => o.ignore_errors([""]),
+            "redactedKeys" => o.redacted_keys([""]),
             "initialScope" => {
-                o.tags = value["tags"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect()
+                value["tags"].as_object().into_iter().flatten().fold(o, |o, (k, v)| o.tag(k.clone(), text(v)))
             }
             "hooks" if value == "poisonProperty" => {
-                o.before_track =
-                    Some(Arc::new(
-                        |event: Value| {
-                            if event["name"] == "poison" { Some(json!("not a record")) } else { Some(event) }
-                        },
-                    ))
+                o.before_track(
+                    |event: Value| {
+                        if event["name"] == "poison" { Some(json!("not a record")) } else { Some(event) }
+                    },
+                )
             }
             "hooks" if all_throw => {
-                let throws: tasalio::Hook = Arc::new(|_| panic!("hook throws"));
-                o.before_send = Some(throws.clone());
-                o.before_track = Some(throws.clone());
-                o.before_breadcrumb = Some(throws.clone());
-                o.before_send_log = Some(throws.clone());
-                o.before_send_span = Some(throws);
+                let throws = |_: Value| -> Option<Value> { panic!("hook throws") };
+                o.before_send(throws)
+                    .before_track(throws)
+                    .before_breadcrumb(throws)
+                    .before_send_log(throws)
+                    .before_send_span(throws)
             }
-            "logger" => o.logger = Some(Arc::new(|_, _: &str| panic!("logger throws"))),
-            "transport" => o.transport = Some(Arc::new(|_| panic!("transport throws"))),
-            "onError" => {}
-            "$runtime" if value == "unreachableHost" => wire.unreachable.store(true, Ordering::Relaxed),
+            "logger" => o.logger(|_, _: &str| panic!("logger throws")),
+            "transport" => o.transport(|_| panic!("transport throws")),
+            "onError" => o,
+            "$runtime" if value == "unreachableHost" => {
+                wire.unreachable.store(true, Ordering::Relaxed);
+                o
+            }
             other => return Err(format!("the runner has no option {other:?}")),
-        }
+        };
     }
     Ok(o)
 }

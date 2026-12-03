@@ -1,10 +1,12 @@
 //! Exceptions from Rust errors and panics: the `source()` chain thrown-first, frames crash-last.
 
+use crate::Options;
 use crate::util::truncate;
 use crate::{Value, json};
 use std::backtrace::Backtrace;
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::{Arc, Mutex};
 
 const MAX_EXCEPTIONS: usize = 5;
 const MAX_FRAMES: usize = 50;
@@ -48,8 +50,13 @@ const NOT_APP: [&str; 16] = [
 ];
 
 /// The type a `dyn Error` was made from, read off its `Debug` output: `ParseIntError { kind: .. }`
-/// is `ParseIntError`. A `Debug` that starts with no identifier gives `Error`.
-pub(crate) fn type_name(err: &dyn Error) -> String {
+/// is `ParseIntError`. A `Debug` that starts with no identifier gives `Error`. An `io::Error`
+/// is named by the error it wraps, else by its kind (`NotFound`).
+pub(crate) fn type_name(err: &(dyn Error + 'static)) -> String {
+    if let Some(io) = err.downcast_ref::<std::io::Error>() {
+        let inner = io.get_ref().map(|inner| type_name(inner)).filter(|name| name != "Error");
+        return inner.unwrap_or_else(|| format!("{:?}", io.kind()));
+    }
     type_from_debug(&format!("{err:?}"))
 }
 
@@ -66,35 +73,33 @@ pub(crate) fn type_from_debug(debug: &str) -> String {
     }
 }
 
-/// The exception chain of an error, the thrown one first; `frames` go on the first.
-pub(crate) fn exceptions(err: &dyn Error, frames: Vec<Value>) -> Vec<Value> {
+/// The exception chain of an error, the thrown one first.
+pub(crate) fn exceptions(err: &(dyn Error + 'static)) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut current: Option<&dyn Error> = Some(err);
+    let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(e) = current.take() {
         if out.len() == MAX_EXCEPTIONS {
             break;
         }
-        out.push(exception(&type_name(e), &e.to_string(), Vec::new()));
+        out.push(exception(&type_name(e), &e.to_string()));
         current = e.source();
-    }
-    if let Some(first) = out.first_mut() {
-        first["stack"] = Value::Array(frames);
     }
     out
 }
 
-pub(crate) fn exception(kind: &str, value: &str, frames: Vec<Value>) -> Value {
-    json!({ "type": truncate(kind, 256), "value": truncate(value, 8192), "stack": frames })
+pub(crate) fn exception(kind: &str, value: &str) -> Value {
+    json!({ "type": truncate(kind, 256), "value": truncate(value, 8192), "stack": [] })
 }
 
 /// Frames of a captured backtrace, crash-last, without the panic and capture machinery.
-pub(crate) fn frames(backtrace: &Backtrace) -> Vec<Value> {
-    parse(&backtrace.to_string())
+pub(crate) fn frames(backtrace: &Backtrace, opts: &Options) -> Vec<Value> {
+    parse(&backtrace.to_string(), opts)
 }
 
 /// Parses std's backtrace text (`  3: crate::f\n      at ./src/main.rs:4:5`). Frames come innermost
-/// first; the wire wants them crash-last, columns 0-based.
-pub(crate) fn parse(text: &str) -> Vec<Value> {
+/// first; the wire wants them crash-last, columns 0-based. Source lines go on the crashing frame
+/// and the deepest in-app one, the two the server keeps them for.
+pub(crate) fn parse(text: &str, opts: &Options) -> Vec<Value> {
     let mut raw: Vec<(String, Option<Location>)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -112,30 +117,30 @@ pub(crate) fn parse(text: &str) -> Vec<Value> {
         .iter()
         .take_while(|(f, at)| machinery(f) || at.as_ref().is_some_and(|(file, ..)| file.contains("/tracing-")))
         .count();
-    let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut deepest_app = true;
     let mut frames: Vec<Value> = raw[skip..]
         .iter()
         .take(MAX_FRAMES)
-        .map(|(function, location)| {
+        .enumerate()
+        .map(|(i, (function, location))| {
             let function = strip_hash(function);
-            let mut frame = json!({ "function": truncate(function, 512) });
-            match location {
-                Some((file, line, col)) => {
-                    let in_app = in_app_file(file);
-                    frame["file"] = json!(truncate(file, 512));
-                    frame["line"] = json!(line);
-                    if let Some(col) = col {
-                        frame["col"] = json!(col.saturating_sub(1));
-                    }
-                    frame["in_app"] = json!(in_app && !NOT_APP.iter().any(|p| function.starts_with(p)));
-                    if in_app {
-                        add_source(&mut frame, file, *line, &mut files);
-                    }
+            let path = function.trim_start_matches('<');
+            let listed = |list: &[String]| list.iter().any(|p| !p.is_empty() && path.starts_with(p.as_str()));
+            let guess = location.as_ref().is_none_or(|(file, ..)| in_app_file(file))
+                && !NOT_APP.iter().any(|p| path.starts_with(p));
+            let in_app = listed(&opts.in_app_include) || (guess && !listed(&opts.in_app_exclude));
+            let mut frame = json!({ "function": truncate(function, 512), "in_app": in_app });
+            if let Some((file, line, col)) = location {
+                frame["file"] = json!(truncate(file, 512));
+                frame["line"] = json!(line);
+                if let Some(col) = col {
+                    frame["col"] = json!(col.saturating_sub(1));
                 }
-                None => {
-                    frame["in_app"] = json!(!NOT_APP.iter().any(|p| function.trim_start_matches('<').starts_with(p)))
+                if i == 0 || (in_app && deepest_app) {
+                    add_source(&mut frame, file, *line);
                 }
             }
+            deepest_app &= !in_app;
             frame
         })
         .collect();
@@ -175,14 +180,28 @@ fn in_app_file(file: &str) -> bool {
         || file.contains("\\.cargo\\registry\\"))
 }
 
-fn add_source(frame: &mut Value, file: &str, line: u64, files: &mut HashMap<String, Option<Vec<String>>>) {
-    let lines = files.entry(file.to_owned()).or_insert_with(|| {
-        let meta = std::fs::metadata(file).ok()?;
-        if meta.len() > 1 << 20 {
-            return None;
+type Lines = Option<Arc<Vec<String>>>;
+
+/// Source files read so far, process-wide; at most 64, then it starts over.
+static FILES: Mutex<Option<HashMap<String, Lines>>> = Mutex::new(None);
+
+fn add_source(frame: &mut Value, file: &str, line: u64) {
+    let lines = {
+        let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+        let files = files.get_or_insert_with(HashMap::new);
+        if files.len() >= 64 && !files.contains_key(file) {
+            files.clear();
         }
-        Some(std::fs::read_to_string(file).ok()?.lines().map(|l| truncate(l, 512)).collect())
-    });
+        files
+            .entry(file.to_owned())
+            .or_insert_with(|| {
+                if std::fs::metadata(file).ok()?.len() > 1 << 20 {
+                    return None;
+                }
+                Some(Arc::new(std::fs::read_to_string(file).ok()?.lines().map(|l| truncate(l, 512)).collect()))
+            })
+            .clone()
+    };
     let Some(lines) = lines else { return };
     let index = (line as usize).wrapping_sub(1);
     let Some(current) = lines.get(index) else { return };
@@ -213,7 +232,7 @@ mod tests {
     #[test]
     fn parses_std_backtrace_crash_last() {
         let text = "   0: rust_begin_unwind\n             at /rustc/abc/library/std/src/panicking.rs:665:5\n   1: core::panicking::panic_fmt\n   2: app::handler::h0123456789abcdef\n             at ./src/missing.rs:12:9\n   3: tokio::runtime::task\n             at /Users/x/.cargo/registry/src/tokio-1/src/rt.rs:3:1\n   4: app::main\n";
-        let frames = parse(text);
+        let frames = parse(text, &Options::default());
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0]["function"], "app::main");
         assert_eq!(frames[1]["in_app"], false);
@@ -223,10 +242,22 @@ mod tests {
     }
 
     #[test]
+    fn in_app_include_and_exclude() {
+        let text = "   0: vendored::call\n             at ./src/vendored.rs:1:1\n   1: tokio::spawn\n   2: app::main\n             at ./src/main.rs:2:1\n";
+        let opts = Options::new().in_app_include(["tokio::"]).in_app_exclude(["vendored::"]);
+        let in_app: Vec<bool> = parse(text, &opts).iter().map(|f| f["in_app"] == true).collect();
+        assert_eq!(in_app, [true, true, false]);
+    }
+
+    #[test]
     fn type_from_debug() {
         let e = "x".parse::<i32>().unwrap_err();
         assert_eq!(type_name(&e), "ParseIntError");
         let io = std::io::Error::other("boom");
-        assert_eq!(type_name(&io), "Custom");
+        assert_eq!(type_name(&io), "Other");
+        let missing = std::fs::read("/nonexistent/tasalio").unwrap_err();
+        assert_eq!(type_name(&missing), "NotFound");
+        let wrapped = std::io::Error::other(e);
+        assert_eq!(type_name(&wrapped), "ParseIntError");
     }
 }

@@ -4,7 +4,7 @@
 
 use crate::Client;
 use crate::{Map, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -58,10 +58,34 @@ pub(crate) struct Entry {
 
 thread_local! {
     static CTX: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    static SDK_THREAD: Cell<bool> = const { Cell::new(false) };
+    static PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as the SDK's own: its panics and `tracing` events are not the app's.
+pub(crate) fn mark_sdk_thread() {
+    let _ = SDK_THREAD.try_with(|t| t.set(true));
+}
+
+pub(crate) fn on_sdk_thread() -> bool {
+    SDK_THREAD.try_with(Cell::get).unwrap_or(true)
+}
+
+/// Sets whether this thread is inside the panic hook; returns the previous state.
+pub(crate) fn set_panic_hook(inside: bool) -> bool {
+    PANIC_HOOK.try_with(|p| p.replace(inside)).unwrap_or(true)
+}
+
+pub(crate) fn in_panic_hook() -> bool {
+    PANIC_HOOK.try_with(Cell::get).unwrap_or(true)
 }
 
 pub(crate) fn current() -> Vec<Entry> {
-    CTX.try_with(|c| c.borrow().clone()).unwrap_or_default()
+    CTX.try_with(|c| c.try_borrow().map(|v| v.clone()).unwrap_or_default()).unwrap_or_default()
+}
+
+pub(crate) fn last_client() -> Option<Client> {
+    CTX.try_with(|c| c.borrow().last().map(|e| e.client.clone())).ok().flatten()
 }
 
 pub(crate) fn entry(client: &Client) -> Option<Entry> {
@@ -117,12 +141,12 @@ impl<F: Future> Future for ScopeFuture<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
         let ctx = std::mem::take(&mut this.ctx);
-        let previous = CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx)).ok();
-        let restore = Restore(previous);
+        let mut restore = Restore(CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx)).ok());
         let poll = this.future.as_mut().poll(cx);
         // Changes made during the poll (a span started, identity adopted) stay with this future.
-        this.ctx = current();
-        drop(restore);
+        if let Some(previous) = restore.0.take() {
+            this.ctx = CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), previous)).unwrap_or_default();
+        }
         poll
     }
 }
