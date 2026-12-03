@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-features --all-targets -- -D warnings
+      - run: cargo clippy --no-default-features -- -D warnings
+      - name: Unit tests, doc tests and spec fixtures
+        run: cargo test --all-features
+      - run: cargo doc --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-features --lib
+      - run: cargo check --locked --no-default-features --lib
+
+  semver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-semver-checks
+      - name: Public API against the previous commit (crates.io once published)
+        run: cargo semver-checks --all-features --baseline-rev "${{ github.event.pull_request.base.sha || 'HEAD~1' }}"
+
+  spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        id: spec
+        continue-on-error: true
+        with:
+          repository: tasalio/spec
+          path: .spec
+          token: ${{ secrets.SPEC_TOKEN || github.token }}
+      - name: Say why the rest is skipped
+        if: steps.spec.outcome != 'success'
+        run: echo "::warning::Could not check out tasalio/spec; add a SPEC_TOKEN secret that can read it."
+      - name: Vendored spec is current
+        if: steps.spec.outcome == 'success'
+        run: .spec/bin/sync --check .
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.spec.outcome == 'success'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.spec.outcome == 'success'
+        with:
+          workspaces: |
+            e2e/apps/axum
+            e2e/apps/actix
+      - name: Axum app against the mock ingest
+        if: steps.spec.outcome == 'success'
+        run: e2e/run.sh axum
+        env:
+          SPEC_DIR: .spec
+      - name: Actix app against the mock ingest
+        if: steps.spec.outcome == 'success'
+        run: e2e/run.sh actix
+        env:
+          SPEC_DIR: .spec
