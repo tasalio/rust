@@ -107,10 +107,11 @@ pub(crate) fn parse(text: &str, opts: &Options) -> Vec<Value> {
             if let Some(last) = raw.last_mut().filter(|f| f.1.is_none()) {
                 last.1 = parse_location(location);
             }
-        } else if let Some((index, function)) = line.split_once(": ") {
-            if index.chars().all(|c| c.is_ascii_digit()) && !index.is_empty() {
-                raw.push((function.trim().to_owned(), None));
-            }
+        } else if let Some((index, function)) = line.split_once(": ")
+            && index.chars().all(|c| c.is_ascii_digit())
+            && !index.is_empty()
+        {
+            raw.push((function.trim().to_owned(), None));
         }
     }
     let skip = raw

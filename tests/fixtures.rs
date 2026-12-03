@@ -255,18 +255,15 @@ fn run<'a>(env: &'a Env, steps: &'a [Value]) -> Fut<'a, Result<Flow, String>> {
             }
             let started = Instant::now();
             let out = exec(env, step, &args).await?;
-            if let Some(limit) = step["withinMs"].as_u64() {
-                if started.elapsed() > Duration::from_millis(limit) {
-                    return Err(format!("{} took {:?}", step["do"], started.elapsed()));
-                }
+            if let Some(limit) = step["withinMs"].as_u64()
+                && started.elapsed() > Duration::from_millis(limit)
+            {
+                return Err(format!("{} took {:?}", step["do"], started.elapsed()));
             }
-            if let Some(expected) = step.get("returns") {
-                if out.ret != *expected || out.thrown.is_some() {
-                    return Err(format!(
-                        "{} returned {} (thrown {:?}), want {expected}",
-                        step["do"], out.ret, out.thrown
-                    ));
-                }
+            if let Some(expected) = step.get("returns")
+                && (out.ret != *expected || out.thrown.is_some())
+            {
+                return Err(format!("{} returned {} (thrown {:?}), want {expected}", step["do"], out.ret, out.thrown));
             }
             match (step.get("throws"), out.thrown) {
                 (Some(expected), Some(m)) if m.contains(expected.as_str().unwrap_or("")) => {}

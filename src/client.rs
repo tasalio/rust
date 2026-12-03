@@ -258,15 +258,15 @@ impl Client {
         if Self::remote(&shared, "/enabled") == json!(false) {
             return None;
         }
-        if let Some(min) = Self::remote(&shared, "/min_sdk_version/tasalio-rust").as_str() {
-            if semver(crate::VERSION) < semver(min) {
-                self.inner.diag.log(
-                    Level::Warn,
-                    "min_sdk",
-                    &format!("the server needs tasalio {min} or later; this {} sends nothing", crate::VERSION),
-                );
-                return None;
-            }
+        if let Some(min) = Self::remote(&shared, "/min_sdk_version/tasalio-rust").as_str()
+            && semver(crate::VERSION) < semver(min)
+        {
+            self.inner.diag.log(
+                Level::Warn,
+                "min_sdk",
+                &format!("the server needs tasalio {min} or later; this {} sends nothing", crate::VERSION),
+            );
+            return None;
         }
         Some(shared)
     }
@@ -500,10 +500,10 @@ impl Client {
         let finish = move || {
             let opts = client.opts();
             let frames = frames.resolve(opts);
-            if let Some(first) = item["exceptions"].as_array_mut().and_then(|e| e.first_mut()) {
-                if !frames.is_empty() {
-                    first["stack"] = Value::Array(frames);
-                }
+            if let Some(first) = item["exceptions"].as_array_mut().and_then(|e| e.first_mut())
+                && !frames.is_empty()
+            {
+                first["stack"] = Value::Array(frames);
             }
             let item = hook(&client.inner.diag, &opts.before_send, item);
             if item.is_none() {
