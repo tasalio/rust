@@ -61,7 +61,12 @@
             "onunhandledrejection",
             "uncaughtException",
             "unhandledRejection",
-            "manual"
+            "manual",
+            "uncaught",
+            "panic",
+            "framework",
+            "job",
+            "logger"
         ],
         "frameOrder": "crash-last",
         "exceptionOrder": "thrown-first",
@@ -81,7 +86,10 @@
         "categories": [
             "event",
             "identify",
-            "error"
+            "error",
+            "log",
+            "span",
+            "replay"
         ]
     },
     "sourcemaps": {

@@ -3,7 +3,7 @@
   "version": 1,
   "$notes": {
     "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
-    "config": "`config` is the /v1/config body the runner serves before init; `configStatus` overrides its status. A runner waits for the config to load before the first step."
+    "config": "`config` is the /v1/config body the runner serves before init; `configStatus` overrides its status. A runner waits for the config to load before the first step. In `min_sdk_version`, the key `$lib` stands for the SDK's own `$lib` name; the runner replaces it."
   },
   "scenarios": [
     {
@@ -107,7 +107,9 @@
       "name": "min_sdk_version above this SDK makes it inert",
       "capability": "config",
       "config": {
-        "min_sdk_version": "999.0.0"
+        "min_sdk_version": {
+          "$lib": "999.0.0"
+        }
       },
       "steps": [
         {

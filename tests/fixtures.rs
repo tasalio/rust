@@ -505,8 +505,10 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
     if script {
         *wire.script.lock().unwrap() = case["respond"].as_array().cloned().unwrap_or_default();
         if !case["config"].is_null() || !case["configStatus"].is_null() {
-            *wire.config.lock().unwrap() =
-                Some((case["configStatus"].as_u64().unwrap_or(200) as u16, case["config"].clone()));
+            *wire.config.lock().unwrap() = Some((
+                case["configStatus"].as_u64().unwrap_or(200) as u16,
+                serde_json::from_str(&case["config"].to_string().replace("\"$lib\"", "\"tasalio-rust\"")).unwrap(),
+            ));
         }
     }
     for (key, value) in given.as_object().into_iter().flatten() {
@@ -516,11 +518,11 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
             "environment" => o.environment = value.as_str().map(str::to_owned),
             "service" => o.service = value.as_str().map(str::to_owned),
             "enabled" => o.enabled = value.as_bool(),
-            "writeKey" => o.key = value.as_str().map(str::to_owned),
+            "key" => o.key = value.as_str().map(str::to_owned),
             "traces" => o.traces = value.as_bool().unwrap(),
             "tracesSampleRate" => o.traces_sample_rate = value.as_f64(),
             "eventSampleRate" => o.event_sample_rate = value.as_f64(),
-            "shutdownTimeout" => o.shutdown_timeout_ms = value.as_u64().unwrap(),
+            "shutdownTimeoutMs" => o.shutdown_timeout_ms = value.as_u64().unwrap(),
             "tracePropagationTargets" => {
                 o.trace_propagation_targets = value.as_array().unwrap().iter().map(text).collect()
             }

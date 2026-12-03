@@ -28,24 +28,30 @@ const BLOCKED_IDS: [&str; 17] = [
     "[object object]",
 ];
 
-const REDACTED: [&str; 20] = [
+const REDACTED: [&str; 26] = [
     "password",
     "passwd",
     "pwd",
     "secret",
     "token",
     "auth",
-    "api_key",
+    "authorization",
+    "api key",
     "apikey",
+    "private key",
     "jwt",
     "bearer",
     "session",
+    "session id",
+    "sessionid",
     "sid",
     "cookie",
+    "set cookie",
     "csrf",
     "xsrf",
     "credential",
-    "card",
+    "credentials",
+    "card number",
     "cvv",
     "ssn",
     "iban",
@@ -184,9 +190,34 @@ pub(crate) fn bounded(value: &Value, depth: usize, max_str: usize, max_keys: usi
     })
 }
 
+fn words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut out = vec![String::new()];
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1);
+        if matches!(c, '_' | '-' | '.') || c.is_whitespace() {
+            out.push(String::new());
+            continue;
+        }
+        if c.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || prev.is_some_and(char::is_uppercase) && next.is_some_and(|n| n.is_lowercase()))
+        {
+            out.push(String::new());
+        }
+        out.last_mut().unwrap().extend(c.to_lowercase());
+    }
+    out.retain(|w| !w.is_empty());
+    out
+}
+
 pub(crate) fn redacted(key: &str, extra: &[String]) -> bool {
-    let key = key.to_lowercase();
-    REDACTED.iter().any(|r| key.contains(r)) || extra.iter().any(|r| !r.is_empty() && key.contains(&r.to_lowercase()))
+    let found = words(key);
+    REDACTED.iter().copied().chain(extra.iter().map(String::as_str)).any(|r| {
+        let run = words(r);
+        !run.is_empty() && found.windows(run.len()).any(|w| w == run)
+    })
 }
 
 /// Values under a sensitive key become `[Filtered]`, at every depth; the key stays.

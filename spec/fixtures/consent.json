@@ -3,7 +3,7 @@
   "version": 1,
   "$notes": {
     "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
-    "options": "`options` are passed to init. `storage` in expect lists what persisted storage may hold after the steps: `empty` means nothing was written, cookies included. A runner reads storage through its own test double."
+    "options": "`options` are passed to init. `storage` in expect lists what persisted storage may hold after the steps: `empty` means nothing was written, cookies included; a list names the only keys allowed. A runner reads storage through its own test double."
   },
   "scenarios": [
     {
@@ -200,7 +200,9 @@
             }
           }
         ],
-        "storage": "empty"
+        "storage": [
+          "tsl_consent"
+        ]
       }
     },
     {

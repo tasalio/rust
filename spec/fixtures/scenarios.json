@@ -273,7 +273,7 @@
         }
       ],
       "options": {
-        "shutdownTimeout": 200
+        "shutdownTimeoutMs": 200
       },
       "steps": [
         {
@@ -1228,7 +1228,7 @@
       "capability": "server",
       "options": {
         "enabled": false,
-        "writeKey": null
+        "key": null
       },
       "steps": [
         {
@@ -1635,6 +1635,87 @@
             "reason": "invalid",
             "category": "event",
             "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "sensitive keys are filtered by whole words",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "setContext",
+          "args": [
+            {
+              "password": "a",
+              "userToken": "b",
+              "X-Api-Key": "c",
+              "session_id": "d",
+              "author": "e",
+              "inside": "f",
+              "cache_key": "g",
+              "card_brand": "h"
+            }
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "saved",
+            {
+              "password": "a",
+              "userToken": "b",
+              "X-Api-Key": "c",
+              "session_id": "d",
+              "author": "e",
+              "inside": "f",
+              "cache_key": "g",
+              "card_brand": "h"
+            }
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "context": {
+                "password": "[Filtered]",
+                "userToken": "[Filtered]",
+                "X-Api-Key": "[Filtered]",
+                "session_id": "[Filtered]",
+                "author": "e",
+                "inside": "f",
+                "cache_key": "g",
+                "card_brand": "h"
+              }
+            }
+          },
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "saved",
+              "payload": {
+                "password": "[Filtered]",
+                "userToken": "[Filtered]",
+                "X-Api-Key": "[Filtered]",
+                "session_id": "[Filtered]",
+                "author": "e",
+                "inside": "f",
+                "cache_key": "g",
+                "card_brand": "h"
+              }
+            }
           }
         ]
       }

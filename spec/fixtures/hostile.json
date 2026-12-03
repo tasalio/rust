@@ -1543,7 +1543,7 @@
       "name": "no key: inert, logged once, never thrown",
       "capability": "common",
       "options": {
-        "writeKey": null
+        "key": null
       },
       "steps": [
         {
@@ -1588,7 +1588,7 @@
       "name": "a key the SDK refuses: inert, logged once, never thrown",
       "capability": "browser",
       "options": {
-        "writeKey": "tsl_sk_secret"
+        "key": "tsl_sk_secret"
       },
       "steps": [
         {

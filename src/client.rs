@@ -190,7 +190,7 @@ impl Client {
         if self.remote("/enabled") == json!(false) {
             return None;
         }
-        if let Some(min) = self.remote("/min_sdk_version").as_str() {
+        if let Some(min) = self.remote("/min_sdk_version/tasalio-rust").as_str() {
             if semver(crate::VERSION) < semver(min) {
                 self.inner.diag.log(
                     Level::Warn,
