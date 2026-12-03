@@ -67,21 +67,52 @@ jobs:
       - name: Vendored spec is current
         if: steps.spec.outcome == 'success'
         run: .spec/bin/sync --check .
-      - uses: dtolnay/rust-toolchain@stable
-        if: steps.spec.outcome == 'success'
-      - uses: Swatinem/rust-cache@v2
-        if: steps.spec.outcome == 'success'
+
+  sdk-apps-plan:
+    runs-on: ubuntu-latest
+    env:
+      HAS_APP: ${{ secrets.TASALIO_CI_APP_KEY != '' }}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - if: env.HAS_APP != 'true'
+        run: echo "::warning::No TASALIO_CI_APP_ID / TASALIO_CI_APP_KEY secrets, so the sdk-apps end-to-end apps did not run."
+      - if: env.HAS_APP == 'true'
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          workspaces: |
-            e2e/apps/axum
-            e2e/apps/actix
-      - name: Axum app against the mock ingest
-        if: steps.spec.outcome == 'success'
-        run: e2e/run.sh axum
-        env:
-          SPEC_DIR: .spec
-      - name: Actix app against the mock ingest
-        if: steps.spec.outcome == 'success'
-        run: e2e/run.sh actix
-        env:
-          SPEC_DIR: .spec
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - if: env.HAS_APP == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - id: plan
+        run: echo "matrix=$([ "$HAS_APP" = true ] && bin/plan --sdk rust || echo '{"include":[]}')" >> "$GITHUB_OUTPUT"
+
+  sdk-apps:
+    needs: sdk-apps-plan
+    if: needs.sdk-apps-plan.outputs.matrix != '{"include":[]}'
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sdk-apps-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: sdk, persist-credentials: false }
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.TASALIO_CI_APP_ID }}
+          private-key: ${{ secrets.TASALIO_CI_APP_KEY }}
+          repositories: sdk-apps
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { repository: tasalio/sdk-apps, path: sdk-apps, token: "${{ steps.token.outputs.token }}", persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: 24 }
+      - run: sdk-apps/bin/run "$APP" --from sdk --versions min,latest
+        env: { APP: "${{ matrix.app }}" }

@@ -10,7 +10,7 @@ documentation = "https://docs.rs/tasalio"
 readme = "README.md"
 keywords = ["error-tracking", "analytics", "tracing", "logging", "observability"]
 categories = ["development-tools::debugging", "development-tools::profiling"]
-exclude = ["e2e/", "spec/", ".github/"]
+exclude = ["spec/", ".github/"]
 
 [features]
 default = ["rustls"]
