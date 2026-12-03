@@ -1,0 +1,163 @@
+//! A `tracing-subscriber` layer: events at `INFO` and above become OTLP logs and breadcrumbs,
+//! spans become traces, and an `ERROR` event with an error field is also captured as an error.
+//!
+//! ```no_run
+//! use tracing_subscriber::prelude::*;
+//! let tasalio = tasalio::init(tasalio::Options::default());
+//! tracing_subscriber::registry().with(tasalio::tracing::layer(&tasalio)).init();
+//! tracing::error!(error = &std::io::Error::other("disk full") as &dyn std::error::Error, "upload failed");
+//! ```
+
+use crate::trace::{INTERNAL, SpanData};
+use crate::{CallOptions, Client, Level, error, util};
+use ::tracing::field::{Field, Visit};
+use ::tracing::{Event, Subscriber, span};
+use serde_json::{Map, Value, json};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::registry::LookupSpan;
+
+/// The layer for `client`. Events and spans below `INFO` are not sent.
+pub fn layer(client: &Client) -> TasalioLayer {
+    TasalioLayer { client: client.clone() }
+}
+
+#[derive(Clone, Debug)]
+pub struct TasalioLayer {
+    client: Client,
+}
+
+#[derive(Default)]
+struct Fields {
+    message: Option<String>,
+    attributes: Map<String, Value>,
+    error: Option<Vec<Value>>,
+    error_text: Option<String>,
+}
+
+impl Fields {
+    fn put(&mut self, field: &Field, value: Value) {
+        let name = field.name();
+        if name == "message" {
+            self.message = value.as_str().map(str::to_owned).or_else(|| Some(value.to_string()));
+            return;
+        }
+        if matches!(name, "error" | "exception" | "err") && self.error_text.is_none() {
+            self.error_text = value.as_str().map(str::to_owned);
+        }
+        self.attributes.insert(name.to_owned(), value);
+    }
+}
+
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.put(field, json!(util::truncate(value, 2048)));
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.put(field, json!(value));
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.put(field, json!(value));
+    }
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.put(field, json!(value));
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.put(field, json!(value));
+    }
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.error.get_or_insert_with(|| error::exceptions(value, Vec::new()));
+        self.put(field, json!(util::truncate(&value.to_string(), 2048)));
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.put(field, json!(util::truncate(&format!("{value:?}"), 2048)));
+    }
+}
+
+fn level(level: &::tracing::Level) -> Level {
+    match *level {
+        ::tracing::Level::ERROR => Level::Error,
+        ::tracing::Level::WARN => Level::Warn,
+        ::tracing::Level::INFO => Level::Info,
+        ::tracing::Level::DEBUG => Level::Debug,
+        _ => Level::Trace,
+    }
+}
+
+impl TasalioLayer {
+    fn scrubbed(&self, attributes: Map<String, Value>) -> Map<String, Value> {
+        util::properties(Value::Object(attributes), &self.client.inner.config.opts.redacted_keys)
+    }
+}
+
+impl<S> Layer<S> for TasalioLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        if level(attrs.metadata().level()) < Level::Info {
+            return;
+        }
+        let Some(span) = ctx.span(id) else { return };
+        let name = attrs.metadata().name().to_owned();
+        let parent = span
+            .scope()
+            .skip(1)
+            .find_map(|p| p.extensions().get::<SpanData>().map(|d| d.child(name.clone(), INTERNAL)));
+        let mut data = parent.unwrap_or_else(|| self.client.begin_span(name, INTERNAL));
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        data.attributes = self.scrubbed(fields.attributes);
+        span.extensions_mut().insert(data);
+    }
+
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        let scrubbed = self.scrubbed(fields.attributes);
+        if let Some(data) = span.extensions_mut().get_mut::<SpanData>() {
+            data.attributes.extend(scrubbed);
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        let level = level(meta.level());
+        if level < Level::Info || meta.target().starts_with("tasalio") {
+            return;
+        }
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let message = fields.message.clone().unwrap_or_default();
+        let span = ctx.event_span(event);
+        let ids = span.as_ref().and_then(|s| {
+            let mut ext = s.extensions_mut();
+            let data = ext.get_mut::<SpanData>()?;
+            data.error |= level >= Level::Error;
+            Some((Some(data.trace_id.clone()), Some(data.span_id.clone())))
+        });
+        let client = &self.client;
+        let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
+        client.log_record(level, &message, self.scrubbed(fields.attributes), trace_id, span_id);
+        client.add_breadcrumb(json!({ "category": meta.target(), "message": message, "level": level.as_str() }));
+        if level >= Level::Error {
+            let exceptions = match (fields.error, fields.error_text) {
+                (Some(exceptions), _) => Some(exceptions),
+                (None, Some(text)) => Some(vec![error::exception(&error::type_from_debug(&text), &text, Vec::new())]),
+                _ => None,
+            };
+            if let Some(mut exceptions) = exceptions {
+                exceptions[0]["stack"] = Value::Array(error::frames(&std::backtrace::Backtrace::force_capture()));
+                client.capture(exceptions, "error", "logger", false, &CallOptions::default());
+            }
+        }
+    }
+
+    fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(&id) else { return };
+        let data = span.extensions_mut().remove::<SpanData>();
+        if let Some(data) = data {
+            self.client.end_span(data);
+        }
+    }
+}
