@@ -60,16 +60,16 @@ Errors, events, logs, traces and heartbeats from Rust services, sent to [Tasalio
 
 ```toml
 [dependencies]
-tasalio = { version = "0.1", features = ["axum", "tracing"] }
+tasalio = { version = "0.2", features = ["axum", "tracing"] }
 ```
 
 ```rust,no_run
 fn main() {
-    let tasalio = tasalio::init(tasalio::Options {
-        key: Some("tsl_sk_...".into()), // or TASALIO_KEY
-        release: Some(tasalio::release!().into()),
-        ..Default::default()
-    });
+    let tasalio = tasalio::init(
+        tasalio::Options::new()
+            .key("tsl_sk_...") // or TASALIO_KEY
+            .release(tasalio::release!()),
+    );
 
     tasalio.track("signed_up", tasalio::json!({ "plan": "pro" }));
     if let Err(err) = "x".parse::<u32>() {
@@ -78,8 +78,8 @@ fn main() {
 } // the guard closes the client here and sends what is queued
 ```
 
-`init` installs a panic hook and returns a guard: keep it alive for the life of `main`. Anywhere else,
-`tasalio::client()` returns the client of the current request, or the global one.
+`init` installs the panic hook and returns a guard: keep it alive for the life of `main`. Anywhere
+else, `tasalio::client()` returns the client of the current request, or the global one.
 
 Use the secret key (`tsl_sk_`). With the public key (`tsl_pk_`) only events and errors are sent, and
 logs and traces stay off. Without a key the SDK logs one error and does nothing.
@@ -89,48 +89,70 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 | Feature | What it adds |
 |---|---|
 | `reqwest` (default) | Sends with your app's reqwest, its blocking client on the SDK's own thread |
-| `hyper` | `hyper::transport(client)`: sends with your app's hyper client and connector, on your Tokio runtime |
-| `axum`, `tower` | `tower::TasalioLayer`: a scope, a SERVER span and error capture per request; axum's matched route |
-| `actix` | `actix::Tasalio` middleware, the same for actix-web |
-| `tracing` | `tracing::layer(&client)`: events become OTLP logs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
+| `hyper` | `hyper::transport(client)`: sends with your app's hyper client and connector |
+| `axum`, `tower` | `tower::TasalioLayer`: a scope and a SERVER span per request; axum's matched route |
+| `actix` | `actix::Tasalio` middleware: the same for actix-web, and 5xx errors captured |
+| `tracing` | `tracing::layer(&client)`: events become OTLP logs and breadcrumbs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
-| `reqwest-middleware` | `reqwest::TasalioMiddleware` for `reqwest-middleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
+| `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
 
-The crate sends through the HTTP client your app already has, so TLS is your app's choice too.
-Pick one:
+The crate depends on nothing besides the integrations you turn on, and its HTTP goes through the
+client your app already has, so TLS, proxies and certificates are your app's choice too. Values are
+built with `tasalio::json!`; every method that takes properties accepts anything `tasalio::ToJson`
+(`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
 
-- **reqwest** (the default). It uses the reqwest your app depends on, with that reqwest's TLS. An app
-  without reqwest adds `reqwest = "0.13"`, whose default features bring TLS. The SDK's background
-  thread sends batches with reqwest's blocking client, so it needs no runtime of yours.
-- **hyper**, for apps on bare hyper. Turn off default features and hand the SDK a client built on your
-  connector, inside your Tokio runtime:
+### Sending: reqwest or hyper
+
+- **reqwest** (the default) uses the reqwest your app depends on. An app without reqwest adds
+  `reqwest = "0.13"`, whose default features bring TLS. If reqwest has no TLS feature, the SDK logs
+  one error naming the fix and sends nothing. To use your own settings (root certificates, a
+  proxy, timeouts), hand the SDK a function that builds the client; it runs on the SDK's thread, so
+  it is fine to call from async code:
+
+  ```rust,ignore
+  let options = tasalio::Options::new().reqwest_client(move || {
+      reqwest::blocking::Client::builder()
+          .add_root_certificate(corporate_ca.clone())
+          .redirect(reqwest::redirect::Policy::none())
+          .build()
+  });
+  ```
+
+  Default headers and cookies set on that client go to Tasalio too, so build one for the SDK.
+- **hyper**, for apps on bare hyper. Turn off default features and hand the SDK a client on your
+  connector. Requests run on a small runtime of the SDK's own, so they never wait on yours, and the
+  transport can be made inside or outside a Tokio runtime:
 
   ```rust,ignore
   let http = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(https_connector);
-  let _tasalio = tasalio::init(tasalio::Options { transport: Some(tasalio::hyper::transport(http)), ..Default::default() });
+  let _tasalio = tasalio::init(tasalio::Options::new().transport(tasalio::hyper::transport(http)));
   ```
+- Neither: `Options::transport` takes your own function from `HttpRequest` to `HttpResponse`.
 
-  On a current-thread runtime, the SDK's sends only progress while the runtime is running.
-- Neither: set `Options::transport` to your own function from `HttpRequest` to `HttpResponse`.
-
-The crate depends on nothing else besides the integrations you turn on. Values are built with
-`tasalio::json!`; every method that takes properties accepts anything that is `tasalio::ToJson`
-(`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
+**Proxies.** reqwest reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (tested in `tests/proxy.rs`).
+**Certificates.** On `scratch` or distroless images, a reqwest built with `native-tls` or
+`rustls-native-certs` needs the system CA bundle: copy `/etc/ssl/certs/ca-certificates.crt` into the
+image, or use reqwest's `rustls` feature with bundled roots.
 
 ## Axum
 
 ```rust,ignore
 use tracing_subscriber::prelude::*;
 
-let tasalio = tasalio::init(tasalio::Options::default());
-tracing_subscriber::registry()
-    .with(tracing_subscriber::fmt::layer())
-    .with(tasalio::tracing::layer(&tasalio))
-    .init();
+#[tokio::main]
+async fn main() {
+    let tasalio = tasalio::init(tasalio::Options::new());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(tasalio::tracing::layer(&tasalio))
+        .init();
 
-let app = axum::Router::new()
-    .route("/users/{id}", axum::routing::get(user))
-    .layer(tasalio::tower::TasalioLayer::new(&tasalio));
+    let app = axum::Router::new()
+        .route("/users/{id}", axum::routing::get(user))
+        .layer(tasalio::tower::TasalioLayer::new(&tasalio));
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
 
 async fn user(axum::extract::Path(id): axum::extract::Path<String>) -> String {
     tasalio::client().set_user(Some(&id));
@@ -142,21 +164,41 @@ Each request gets its own scope: user, tags and breadcrumbs set in a handler sta
 The layer reads `traceparent` and `baggage` (`tasalio.device_id`, `tasalio.session_id`), then the
 `tsl_did` and `tsl_ses` cookies, so a visitor's device and session from the browser SDK reach your
 server's errors and events. A panic in a handler is reported unhandled; a 5xx answer marks the span
-as an error.
+as an error. The layer works inside or outside `tower_http::trace::TraceLayer`.
 
 ## Actix
 
 ```rust,ignore
-let tasalio = tasalio::init(tasalio::Options::default());
-let client = tasalio.0.clone();
-actix_web::HttpServer::new(move || {
-    actix_web::App::new()
-        .wrap(tasalio::actix::Tasalio::new(&client))
-        .route("/users/{id}", actix_web::web::get().to(user))
-})
+#[actix_web::main]
+async fn main() -> std::io::Result<()> {
+    let tasalio = tasalio::init(tasalio::Options::new());
+    let client = tasalio.0.clone();
+    actix_web::HttpServer::new(move || {
+        actix_web::App::new()
+            .wrap(tasalio::actix::Tasalio::new(&client))
+            .route("/users/{id}", actix_web::web::get().to(user))
+    })
+    .bind(("0.0.0.0", 8080))?
+    .run()
+    .await
+}
 ```
 
 An error a handler returns that becomes a 5xx is reported with mechanism `framework`.
+
+## tracing
+
+`tasalio::tracing::layer(&client)` sends `INFO` and above. To send less, filter that layer alone:
+
+```rust,ignore
+use tracing_subscriber::{filter::LevelFilter, prelude::*};
+tracing_subscriber::registry()
+    .with(tasalio::tracing::layer(&tasalio).with_filter(LevelFilter::WARN))
+    .init();
+```
+
+Spans in an unsampled trace cost only their ids. Events from the SDK's own threads (hyper and
+reqwest log there) are never sent back.
 
 ## Spawned tasks
 
@@ -169,15 +211,42 @@ tokio::spawn(tasalio::bind(async move { send_receipt().await }));
 Outside a request, `client.enter_scope(|| ..)` (or `enter_scope_async`) starts a fresh scope and
 trace for one unit of work, such as a queue message.
 
+## Errors and panics
+
+`capture_error` takes any `std::error::Error` and sends its `source()` chain. An `io::Error` is
+named by its kind (`NotFound`) or the error it wraps. Stacks follow Sentry's defaults: panics always
+carry theirs, anyhow and eyre errors carry the backtrace they captured (`RUST_BACKTRACE=1` or
+`RUST_LIB_BACKTRACE=1`), and `capture_error`, `capture_message` and tracing errors carry one when
+`attach_stacktrace(true)` is set. Stacks are resolved on the SDK's thread, after sampling and
+de-duplication, so a dropped error costs nothing.
+
+The panic hook reports a panic as `fatal` and unhandled, then waits up to `shutdown_timeout_ms`
+for it to be sent, since the process may be about to end. Panics on the SDK's own threads are not
+reported. Turn the hook off with `default_integrations(false)`.
+
+Release builds report function names; for file and line too, keep line tables, which cost little:
+
+```toml
+[profile.release]
+debug = "line-tables-only"
+```
+
+Uploading debug files for symbolication is not supported: frames resolve on the machine that
+crashed.
+
 ## Users and events
 
 ```rust,no_run
 let tasalio = tasalio::client();
 tasalio.identify("42", tasalio::json!({ "plan": "pro" }), tasalio::json!({ "first_seen": "2026-12-03" }));
 tasalio.track("invoice_paid", tasalio::json!({ "amount": 120 }));
+tasalio.track_with("invoice_paid", (), &tasalio::CallOptions::new().user_id("43"));
 tasalio.set_tag("region", "eu");
 tasalio.reset(); // on logout: forgets the user, keeps the device
 ```
+
+Consent is collected in the browser (SPEC lists `consent` as a client option); this crate runs on
+your server and has no consent switch.
 
 ## Heartbeats
 
@@ -195,56 +264,83 @@ scheduler.add(Job::new_async("0 0 * * * *", |_, _| Box::pin(async {
 ```
 
 `heartbeat` (and `with_heartbeat` for blocking jobs) pings start, then ok or fail with the job's
-error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself.
+error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself. Pings never
+make the job wait.
 
 ## Flush and close
 
 `flush(timeout)` waits until what is queued is sent and returns `true` when all of it was accepted.
-`close(timeout)` does the same, then refuses new work; the guard calls it on drop.
-`std::process::exit` skips destructors, so call `tasalio.close(None)` before it.
+`close(timeout)` does the same, then refuses new work; the guard calls it on drop. In serverless
+functions (AWS Lambda), call `tasalio.flush(None)` before the handler returns.
+`std::process::exit` skips destructors, so call `tasalio.close(None)` before it. A forked child
+starts its own sender with an empty queue; the parent keeps its own.
 
 ## Options
 
-Every option has a default; `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `TASALIO_DEBUG`,
+Every option has a default. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `TASALIO_DEBUG`,
 `TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE` and `TASALIO_TRACES_SAMPLE_RATE` fill
-what the code leaves out. Code wins over the environment.
+what the code leaves out; code wins over the environment.
 
 | Option | Default | |
 |---|---|---|
 | `key` | `TASALIO_KEY` | `tsl_sk_` secret key |
 | `host` | `https://in.tasalio.com` | Ingest address |
 | `enabled` | `true` | `false` sends nothing |
-| `debug` | `false` | Log what the SDK does |
-| `release` | git SHA from the platform's env var | Use `tasalio::release!()` for `name@version` |
+| `debug` | `false` | Logs every drop, hold, retry and response |
+| `release` | detected | `TASALIO_RELEASE`, else the commit from your platform or CI (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab, CircleCI and others). `tasalio::release!()` gives `name@version` |
 | `environment` | `production` | |
 | `service` | the executable's name | `service.name` on logs and spans |
 | `errors`, `events`, `logs`, `traces` | `true` | Turn a product off |
 | `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
-| `max_queue_size` | `1000` | Records kept while the host is down; the oldest go first |
-| `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | |
+| `max_queue_size` | `1000` | Records kept per endpoint while the host is down; the oldest go first |
+| `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request; `close()` and the flush after a panic |
 | `send_default_pii` | `false` | Keep auth, cookie and IP headers in request data |
+| `attach_stacktrace` | `false` | A stack on `capture_error`, `capture_message` and tracing errors |
+| `in_app_include`, `in_app_exclude` | | Function path prefixes that are (or are not) your code |
 | `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
 | `ignore_errors` | | Errors whose type or message contains one of these are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (as JSON) or return `None` to drop it |
 | `default_integrations` | `true` | The panic hook |
 | `trace_propagation_targets` | none | Hosts that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
-| `tags` | | Tags on every record |
-| `logger` | `tracing` with target `tasalio`, else stderr | Where the SDK's own warnings go |
+| `tag` | | A tag on every error; call once per tag |
+| `logger` | `tracing` with target `tasalio`, else stderr | Where the SDK's own messages go |
 | `transport` | reqwest | Your own HTTP sender, or `hyper::transport(client)` |
+| `reqwest_client` | | A function that builds your reqwest blocking client |
 
-## File and line in release builds
+With `debug(true)` (or `TASALIO_DEBUG=1`) the SDK explains each drop, hold and retry. Without it,
+it warns at most once a minute per cause.
 
-Backtraces come from `std::backtrace`, so release builds report function names (symbols are kept
-unless you strip them). For file and line too, keep line tables, which cost little:
+## Overhead
 
-```toml
-[profile.release]
-debug = "line-tables-only"
-```
+`cargo bench --bench overhead --all-features`, on a Linux container on Apple silicon (arm64):
 
-Uploading debug files for symbolication is not supported yet. Backtraces are captured even when
-`RUST_BACKTRACE` is unset.
+| What | Cost |
+|---|---|
+| `track` | 5.2 µs |
+| `log` | 3.2 µs |
+| `capture_message` (no stack, the default) | 1.9 µs |
+| `capture_message` with `attach_stacktrace` | 4.0 µs |
+| `tracing::info!` inside a span (log, breadcrumb, span) | 16 µs |
+| A request through `TasalioLayer` | +3.5 µs |
+| A future polled in its own scope | +0.4 µs per poll |
+| Memory of a full queue (1000 events and 1000 logs) | 860 KiB |
+| The send path, per record, on the SDK's thread | 0.24 µs |
+
+The app's own thread never waits on the network: `tests/faults.rs` runs 300 requests against an
+ingest that is down, slow (10 s), answering 500, 429 or 413, resetting connections, or returning
+garbage, and checks every status code and the latency against a run without the SDK.
+
+## Support and stability
+
+- **Rust:** 1.85 or later (edition 2024). The minimum moves to a release at least six months old,
+  and only in a minor release, listed in the changelog. CI checks every feature on 1.85.
+- **Frameworks:** axum 0.8, actix-web 4, tracing-subscriber 0.3, reqwest 0.13, hyper 1, anyhow 1 and
+  eyre 0.6. A new major of one of them is supported within a minor release of this crate.
+- **Platforms:** Linux, macOS and Windows, tested in CI.
+- **Versions:** semver. Before 1.0, a breaking change raises the minor version (0.2 to 0.3) and a
+  patch release never breaks. `cargo-semver-checks` guards every change. `Options` and
+  `CallOptions` are built with methods, so new options never break your code.
 
 ## For AI agents
 
@@ -252,11 +348,12 @@ Add this to your `AGENTS.md`:
 
 ```markdown
 - Errors, events, logs and traces go to Tasalio through the `tasalio` crate. Init once in main
-  (`let _tasalio = tasalio::init(..)`), then use `tasalio::client()`. Don't log secrets in event
-  properties. Spawned tasks need `tasalio::bind(future)` to keep the request's user and trace.
+  (`let _tasalio = tasalio::init(tasalio::Options::new())`), then use `tasalio::client()`. Don't
+  log secrets in event properties. Spawned tasks need `tasalio::bind(future)` to keep the
+  request's user and trace.
 ```
 
-MSRV: Rust 1.85. MIT licence.
+MIT licence.
 
 <!-- tasalio:footer -->
 # Resources
