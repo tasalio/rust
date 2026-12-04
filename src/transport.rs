@@ -40,6 +40,8 @@ pub(crate) const USER_AGENT: &str = concat!("tasalio-rust/", env!("CARGO_PKG_VER
 
 /// Set when reqwest answered an `https` URL with "scheme is not http": it was built without TLS.
 static NO_TLS: AtomicBool = AtomicBool::new(false);
+/// Set once an ingest host refuses gzip; everything after goes plain.
+static PLAIN: AtomicBool = AtomicBool::new(false);
 
 /// Sends with reqwest's blocking client (yours, when `make` is given), built on the sender
 /// thread at the first request and again in a forked child.
@@ -518,11 +520,21 @@ impl Shared {
     }
 
     fn post(&self, endpoint: usize, body: String) -> HttpResponse {
+        let mut headers =
+            vec![("Content-Type", "application/json".to_owned()), ("X-Tasalio-Key", self.cfg.key.clone())];
+        let body = if body.len() > 1024 && !PLAIN.load(Ordering::Relaxed) {
+            headers.push(("Content-Encoding", "gzip".to_owned()));
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let _ = std::io::Write::write_all(&mut gz, body.as_bytes());
+            gz.finish().unwrap_or_default()
+        } else {
+            body.into_bytes()
+        };
         self.call(HttpRequest {
             method: "POST",
             url: format!("{}{}", self.cfg.host, PATHS[endpoint]),
-            headers: vec![("Content-Type", "application/json".to_owned()), ("X-Tasalio-Key", self.cfg.key.clone())],
-            body: body.into_bytes(),
+            headers,
+            body,
             timeout: self.cfg.timeout,
         })
     }
@@ -568,6 +580,14 @@ impl Shared {
         let diag = &self.cfg.diag;
         loop {
             let response = self.post(endpoint, body.clone());
+            if response.status == 400
+                && body.len() > 1024
+                && String::from_utf8_lossy(&response.body).to_ascii_lowercase().contains("gzip")
+                && !PLAIN.swap(true, Ordering::Relaxed)
+            {
+                diag.log(Level::Warn, "gzip", "the ingest host refused gzip; sending plain from now on");
+                continue;
+            }
             let decision = decide(endpoint, &response);
             let status = response.status;
             let mut st = self.lock();
@@ -801,6 +821,16 @@ fn rate_limit_categories(header: Option<&str>) -> (u64, Vec<String>) {
     let Some((seconds, categories)) = header.and_then(|h| h.split_once(':')) else { return (0, Vec::new()) };
     let categories = categories.split(';').map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()).collect();
     (seconds.trim().parse().unwrap_or(0), categories)
+}
+
+/// A request body as text, gunzipped when it came compressed.
+#[cfg(test)]
+pub(crate) fn body_text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    if std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(bytes), &mut out).is_ok() {
+        return out;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[cfg(test)]

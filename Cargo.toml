@@ -25,6 +25,8 @@ eyre = ["dep:eyre"]
 reqwest-middleware = ["dep:reqwest", "dep:reqwest-middleware", "dep:http"]
 
 [dependencies]
+# Gzip for request bodies: the rust-lang team's crate, pure Rust by default. Approved 2026-12-04.
+flate2 = "1.1"
 reqwest = { version = "0.13", optional = true, default-features = false }
 hyper = { version = "1", optional = true, default-features = false }
 hyper-util = { version = "0.1", optional = true, default-features = false, features = ["client-legacy", "http1", "tokio"] }

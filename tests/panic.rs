@@ -1,6 +1,7 @@
 //! The panic hook: reports and flushes before the process can die, never deadlocks, and leaves
 //! the SDK's own threads alone. One test, since the hook and the global client are process-wide.
 
+mod common;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,7 +30,7 @@ fn panic_hook() {
                 Some(error)
             })
             .transport(move |req: HttpRequest| {
-                let body = String::from_utf8_lossy(&req.body).into_owned();
+                let body = common::text(&req.body);
                 if body.contains("transport_boom") {
                     panic!("transport boom");
                 }

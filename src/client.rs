@@ -1335,7 +1335,7 @@ mod tests {
                 Options::new().key("tsl_sk_test").host("http://ingest.test").attach_stacktrace(attach).transport(
                     move |req: HttpRequest| {
                         if req.url.ends_with("/v1/errors") {
-                            let body: Value = String::from_utf8_lossy(&req.body).parse().unwrap();
+                            let body: Value = crate::transport::body_text(&req.body).parse().unwrap();
                             lock(&seen).push(body["errors"][0]["exceptions"][0]["stack"].clone());
                         }
                         crate::HttpResponse { status: 202, ..Default::default() }

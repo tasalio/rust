@@ -1,6 +1,7 @@
 //! Runs the spec's fixtures (`spec/fixtures`) against the public API with a scripted transport,
 //! asserting only on what is sent. Capabilities and skips come from `tasalio-spec.json`.
 
+mod common;
 use axum::body::Body;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -74,7 +75,7 @@ fn transport(wire: Arc<Wire>) -> impl Fn(HttpRequest) -> HttpResponse + Send + S
                 None => respond(404, &json!({"error": "not_found"}), &Value::Null),
             };
         }
-        let raw = String::from_utf8_lossy(&req.body).into_owned();
+        let raw = common::text(&req.body);
         let body = raw.parse().unwrap_or(Value::String(raw));
         wire.requests.lock().unwrap().push((path.clone(), query, body.clone()));
         let mut script = wire.script.lock().unwrap();

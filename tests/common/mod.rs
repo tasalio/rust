@@ -78,7 +78,7 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
         if reader.read_exact(&mut body).is_err() {
             return;
         }
-        seen.lock().unwrap().push((line.trim().to_owned(), String::from_utf8_lossy(&body).into_owned()));
+        seen.lock().unwrap().push((line.trim().to_owned(), text(&body)));
         let mut out = &stream;
         let answer = |status: u16| {
             format!(
@@ -102,4 +102,13 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
             return;
         }
     }
+}
+
+/// A request body as text, gunzipped when it came compressed.
+pub fn text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    if flate2::read::GzDecoder::new(bytes).read_to_string(&mut out).is_ok() {
+        return out;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }

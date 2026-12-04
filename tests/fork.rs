@@ -2,6 +2,7 @@
 //! keeps its own. Linux only for now: on macOS the child exits early, not yet diagnosed.
 #![cfg(target_os = "linux")]
 
+mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tasalio::{Client, HttpRequest, HttpResponse, Options};
@@ -19,7 +20,7 @@ fn a_forked_child_sends_its_own_records_only() {
     let client =
         Client::new(Options::new().key("tsl_sk_test").host("http://ingest.test").flush_interval_ms(60_000).transport(
             move |req: HttpRequest| {
-                seen.lock().unwrap().push_str(&String::from_utf8_lossy(&req.body));
+                seen.lock().unwrap().push_str(&common::text(&req.body));
                 HttpResponse { status: 202, ..Default::default() }
             },
         ));
