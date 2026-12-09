@@ -2,8 +2,8 @@
 <p align="center">
   <a href="https://tasalio.com" target="_blank">
     <picture>
-      <source srcset="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/logo-white.svg" media="(prefers-color-scheme: dark)" />
-      <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/logo.svg" alt="Tasalio" width="260" />
+      <source srcset="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/logo-white.svg" media="(prefers-color-scheme: dark)" />
+      <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/logo.svg" alt="Tasalio" width="260" />
     </picture>
   </a>
 </p>
@@ -18,11 +18,11 @@
 Tasalio is error tracking, session replay, logs, traces, product and web analytics, and uptime checks in one place, built for your coding agent to read and act on. Claude Code, Cursor or Codex connects to the [Tasalio MCP server](https://tasalio.com/docs/mcp), reads the errors, sessions, logs, traces and events of the same users, and writes the fix. After the release, Tasalio checks whether the error came back. Hosted in Gravelines, France.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/errors.png" width="270" alt="An error with the line that broke" />
-  <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/logs.png" width="270" alt="Logs" />
-  <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/traces.png" width="270" alt="Traces" />
-  <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/web-analytics.png" width="270" alt="Web analytics" />
-  <img src="https://raw.githubusercontent.com/tasalio/rust/main/.github/readme/overview.png" width="270" alt="A project at a glance" />
+  <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/errors.png" width="270" alt="An error with the line that broke" />
+  <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/logs.png" width="270" alt="Logs" />
+  <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/traces.png" width="270" alt="Traces" />
+  <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/web-analytics.png" width="270" alt="Web analytics" />
+  <img src="https://raw.githubusercontent.com/tasalio/spec/main/readme/assets/overview.png" width="270" alt="A project at a glance" />
 </p>
 
 ## Official Tasalio SDKs
@@ -357,5 +357,6 @@ MIT licence.
 - [Connect your coding agent](https://tasalio.com/docs/mcp)
 - [The wire format](https://tasalio.com/api.md)
 - [How every Tasalio SDK behaves](https://github.com/tasalio/spec)
+- [Changelog](https://github.com/tasalio/rust/blob/main/CHANGELOG.md)
 - [Bug tracker](https://github.com/tasalio/rust/issues)
 <!-- /tasalio:footer -->
