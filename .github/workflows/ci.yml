@@ -45,7 +45,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo package --locked
-      - run: cd target/package/tasalio-*/ && cargo test --all-features
+      - run: cd "target/package/tasalio-$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')" && cargo test --all-features
 
   features:
     name: each feature alone
