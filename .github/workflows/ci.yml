@@ -84,12 +84,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - name: Public API against what was there before this push
+      - name: Public API against the last release
         run: |
-          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD~1
-          cargo semver-checks --all-features --baseline-rev "$BASE"
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}
+          base=$(git describe --tags --abbrev=0 2>/dev/null) || { echo "No release yet, so there is no API to compare with."; exit 0; }
+          cargo semver-checks --all-features --baseline-rev "$base"
 
   bench:
     runs-on: ubuntu-latest
