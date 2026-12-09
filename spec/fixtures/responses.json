@@ -76,7 +76,7 @@
       "status": 307,
       "body": null,
       "action": "shutdown",
-      "why": "Following it would forward the write key and the body to another origin. The endpoint is misconfigured; stop and surface it once."
+      "why": "Following it would forward the key and the body to another origin. The endpoint is misconfigured; stop and surface it once."
     },
     {
       "name": "invalid gzip",
