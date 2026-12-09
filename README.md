@@ -82,8 +82,10 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
 | `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
 
-The crate depends on nothing besides the integrations you turn on, and its HTTP goes through the
-client your app already has, so TLS, proxies and certificates are your app's choice too. Values are
+Besides the integrations you turn on, the crate has one dependency: `flate2`, the rust-lang
+team's gzip, for request bodies. It is pure Rust and brings `miniz_oxide` and `crc32fast`. HTTP goes
+through the client your app already has, so TLS, proxies and certificates are your app's choice
+too. Values are
 built with `tasalio::json!`; every method that takes properties accepts anything `tasalio::ToJson`
 (`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
 
