@@ -46,6 +46,7 @@ Errors, events, logs, traces and heartbeats from Rust services, sent to [Tasalio
 ```toml
 [dependencies]
 tasalio = { version = "0.2", features = ["axum", "tracing"] }
+reqwest = "0.13" # unless your app already has reqwest with TLS
 ```
 
 ```rust,no_run
@@ -85,9 +86,8 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 Besides the integrations you turn on, the crate has one dependency: `flate2`, the rust-lang
 team's gzip, for request bodies. It is pure Rust and brings `miniz_oxide` and `crc32fast`. HTTP goes
 through the client your app already has, so TLS, proxies and certificates are your app's choice
-too. Values are
-built with `tasalio::json!`; every method that takes properties accepts anything `tasalio::ToJson`
-(`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
+too. Values are built with `tasalio::json!`; every method that takes properties accepts anything
+`tasalio::ToJson` (`Value`, strings, numbers, `Option`, `Vec`, maps with string keys).
 
 ### Sending: reqwest or hyper
 
@@ -118,9 +118,10 @@ built with `tasalio::json!`; every method that takes properties accepts anything
 - Neither: `Options::transport` takes your own function from `HttpRequest` to `HttpResponse`.
 
 **Proxies.** reqwest reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` (tested in `tests/proxy.rs`).
-**Certificates.** On `scratch` or distroless images, a reqwest built with `native-tls` or
-`rustls-native-certs` needs the system CA bundle: copy `/etc/ssl/certs/ca-certificates.crt` into the
-image, or use reqwest's `rustls` feature with bundled roots.
+**Certificates.** reqwest 0.13 checks certificates against the system's trust store, with its
+`rustls` feature (the default) and with `native-tls` alike. An image without one, such as `scratch`,
+needs the CA bundle: copy `/etc/ssl/certs/ca-certificates.crt` into it, or give the client your own
+roots with `tls_certs_only` in `reqwest_client`.
 
 ## Axum
 
