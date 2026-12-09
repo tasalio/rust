@@ -1,5 +1,6 @@
 //! After a fork the child starts its own sender with an empty queue (SPEC 16.3); the parent
-//! keeps its own. Linux only for now: on macOS the child exits early, not yet diagnosed.
+//! keeps its own. Linux only: on macOS std parks a thread on a libdispatch semaphore, which does
+//! not survive a fork, so a thread that waited before the fork traps when it waits in the child.
 #![cfg(target_os = "linux")]
 
 mod common;

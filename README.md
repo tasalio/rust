@@ -261,8 +261,9 @@ make the job wait.
 `flush(timeout)` waits until what is queued is sent and returns `true` when all of it was accepted.
 `close(timeout)` does the same, then refuses new work; the guard calls it on drop. In serverless
 functions (AWS Lambda), call `tasalio.flush(None)` before the handler returns.
-`std::process::exit` skips destructors, so call `tasalio.close(None)` before it. A forked child
-starts its own sender with an empty queue; the parent keeps its own.
+`std::process::exit` skips destructors, so call `tasalio.close(None)` before it. On Linux a forked
+child starts its own sender with an empty queue, and the parent keeps its own. On macOS a threaded
+process cannot safely go on after `fork` without `exec`, with or without the SDK.
 
 ## Options
 
