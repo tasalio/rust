@@ -41,9 +41,10 @@ static GLOBAL: OnceLock<Client> = OnceLock::new();
 
 /// Closes its client when dropped, so a `main` that returns or panics sends what is queued.
 /// Keep it alive for the life of the program: `let _tasalio = tasalio::init(..);`.
+/// The guard of a second [`init`] closes nothing: the client belongs to the first.
 #[must_use = "dropping the guard closes the client at once; bind it: let _tasalio = tasalio::init(..)"]
 #[derive(Debug)]
-pub struct Guard(pub Client);
+pub struct Guard(pub Client, bool);
 
 impl std::ops::Deref for Guard {
     type Target = Client;
@@ -54,12 +55,14 @@ impl std::ops::Deref for Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.close(None);
+        if self.1 {
+            self.0.close(None);
+        }
     }
 }
 
 /// Builds the global client, reachable with [`client()`], and installs the panic hook.
-/// A second call warns and returns the first client.
+/// A second call warns and returns the first client, in a guard that does not close it.
 pub fn init(options: Options) -> Guard {
     let mut fresh = false;
     let client = GLOBAL.get_or_init(|| {
@@ -71,7 +74,7 @@ pub fn init(options: Options) -> Guard {
     } else if client.inner.config.opts.default_integrations {
         install_panic_hook();
     }
-    Guard(client.clone())
+    Guard(client.clone(), fresh)
 }
 
 /// The client of the current unit of work, else the global one. Before [`init`] it returns an
