@@ -292,7 +292,7 @@ what the code leaves out; code wins over the environment.
 | `default_integrations` | `true` | The panic hook |
 | `trace_propagation_targets` | none | Hosts that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
 | `tag` | | A tag on every error; call once per tag |
-| `logger` | `tracing` with target `tasalio`, else stderr | Where the SDK's own messages go |
+| `logger` | `tracing` with target `tasalio` once it has a subscriber, else stderr | Where the SDK's own messages go |
 | `transport` | reqwest | Your own HTTP sender, or `hyper::transport(client)` |
 | `reqwest_client` | | A function that builds your reqwest blocking client |
 

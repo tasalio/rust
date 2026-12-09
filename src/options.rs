@@ -230,7 +230,8 @@ setters! {
     default_integrations(v: bool) = v;
     /// Hosts (and their subdomains) whose outgoing requests get `traceparent` and `baggage`.
     trace_propagation_targets(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
-    /// Where the SDK writes its own messages; default `tracing` (target `tasalio`), else stderr.
+    /// Where the SDK writes its own messages; default `tracing` (target `tasalio`) once it has a
+    /// subscriber, else stderr.
     logger(f: impl Fn(Level, &str) + Send + Sync + 'static) = Some(Arc::new(f));
     /// Replaces the HTTP client: one request in, one response out (status 0 for no answer).
     /// [`hyper::transport`](crate::hyper::transport) makes one from your hyper client.
@@ -477,7 +478,17 @@ impl Diag {
 }
 
 #[cfg(feature = "tracing")]
+fn no_subscriber() -> bool {
+    ::tracing::dispatcher::get_default(|d| d.is::<::tracing::subscriber::NoSubscriber>())
+}
+
+/// Until the app has a subscriber, tracing drops the line: `init` runs first, and that is when a
+/// missing key is reported.
+#[cfg(feature = "tracing")]
 fn default_log(level: Level, message: &str) {
+    if no_subscriber() {
+        return eprintln!("[tasalio] {level}: {message}");
+    }
     match level {
         Level::Trace | Level::Debug => ::tracing::debug!(target: "tasalio", "{message}"),
         Level::Info => ::tracing::info!(target: "tasalio", "{message}"),
@@ -494,6 +505,13 @@ fn default_log(level: Level, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn own_messages_go_to_stderr_until_tracing_has_a_subscriber() {
+        assert!(no_subscriber());
+        ::tracing::subscriber::with_default(tracing_subscriber::registry(), || assert!(!no_subscriber()));
+    }
 
     #[test]
     fn release_follows_the_spec_order() {
