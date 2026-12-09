@@ -36,7 +36,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 /// This crate's version, sent as `$lib_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The SDK spec version this crate implements.
-pub const SPEC: &str = "1.1.0";
+pub const SPEC: &str = "1.2.0";
 
 static GLOBAL: RwLock<Option<Client>> = RwLock::new(None);
 

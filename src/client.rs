@@ -330,7 +330,9 @@ impl Client {
         }
     }
 
-    pub(crate) fn trace_ids(&self) -> (Option<String>, Option<String>) {
+    /// The trace id and active span id of the current unit of work, for log lines written
+    /// elsewhere, such as JSON on stdout. Both are `None` outside a unit of work.
+    pub fn trace_ids(&self) -> (Option<String>, Option<String>) {
         let Some(entry) = scope::entry(self) else { return (None, None) };
         let trace = entry.trace.as_ref();
         (trace.map(|t| t.trace_id.clone()), entry.span.or_else(|| trace.and_then(|t| t.remote_parent.clone())))
@@ -831,6 +833,7 @@ impl Client {
             attributes,
             sampled: trace.sampled,
             error: false,
+            ok: false,
             trace: Some(trace),
         }
     }
@@ -875,7 +878,12 @@ impl Client {
 
     /// A span around `f`, a child of the active span. Returns what `f` returns.
     pub fn start_span<R>(&self, name: &str, f: impl FnOnce() -> R) -> R {
-        let span = self.begin_span(name.to_owned(), trace::INTERNAL, Map::new);
+        self.start_span_with(name, (), f)
+    }
+
+    /// [`start_span`](Self::start_span) with attributes, which `traces_sampler` sees on a root span.
+    pub fn start_span_with<R>(&self, name: &str, attributes: impl ToJson, f: impl FnOnce() -> R) -> R {
+        let span = self.own_span(name, attributes);
         let ctx = self.span_ctx(&span);
         scope::run(ctx, move || {
             let _guard = SpanGuard { client: self.clone(), span: Some(span) };
@@ -885,13 +893,55 @@ impl Client {
 
     /// The async form of [`start_span`](Self::start_span).
     pub fn start_span_async<F: Future>(&self, name: &str, future: F) -> ScopeFuture<impl Future<Output = F::Output>> {
-        let span = self.begin_span(name.to_owned(), trace::INTERNAL, Map::new);
+        self.start_span_async_with(name, (), future)
+    }
+
+    /// The async form of [`start_span_with`](Self::start_span_with).
+    pub fn start_span_async_with<F: Future>(
+        &self,
+        name: &str,
+        attributes: impl ToJson,
+        future: F,
+    ) -> ScopeFuture<impl Future<Output = F::Output>> {
+        let span = self.own_span(name, attributes);
         let ctx = self.span_ctx(&span);
         let guard = SpanGuard { client: self.clone(), span: Some(span) };
         ScopeFuture::new(ctx, async move {
             let _guard = guard;
             future.await
         })
+    }
+
+    fn own_span(&self, name: &str, attributes: impl ToJson) -> SpanData {
+        let redacted = &self.opts().redacted_keys;
+        self.begin_span(name.to_owned(), trace::INTERNAL, || util::properties(attributes.into_json(), redacted))
+    }
+
+    /// The `traceparent` of the active span, for work that goes on elsewhere, such as a queued
+    /// job, to pass to [`continue_trace`](Self::continue_trace). `None` outside a unit of work.
+    pub fn traceparent(&self) -> Option<String> {
+        let entry = scope::entry(self)?;
+        let trace = entry.trace?;
+        let span = entry.span.or(trace.remote_parent).unwrap_or_else(|| util::hex_id(8));
+        Some(trace::traceparent(&trace.trace_id, &span, trace.sampled))
+    }
+
+    /// Runs `f` as a new unit of work, like [`enter_scope`](Self::enter_scope), in the trace of
+    /// `traceparent`: its spans are children of that span and follow its sampling. An invalid
+    /// `traceparent` starts a new trace.
+    pub fn continue_trace<R>(&self, traceparent: &str, f: impl FnOnce() -> R) -> R {
+        scope::run(self.continued(traceparent), f)
+    }
+
+    /// The async form of [`continue_trace`](Self::continue_trace).
+    pub fn continue_trace_async<F: Future>(&self, traceparent: &str, future: F) -> ScopeFuture<F> {
+        ScopeFuture::new(self.continued(traceparent), future)
+    }
+
+    fn continued(&self, traceparent: &str) -> Vec<Entry> {
+        let fresh = self.fresh();
+        let trace = trace::parse_traceparent(traceparent).map(|incoming| self.new_trace(Some(incoming)));
+        scope::with_entry(Entry { trace: trace.or(fresh.trace), ..fresh })
     }
 
     /// Starts a `CLIENT` span for an outgoing request made with any HTTP client. Add
@@ -909,10 +959,7 @@ impl Client {
         });
         let mut headers = Vec::new();
         if targeted {
-            headers.push((
-                "traceparent",
-                format!("00-{}-{}-{}", span.trace_id, span.span_id, if span.sampled { "01" } else { "00" }),
-            ));
+            headers.push(("traceparent", trace::traceparent(&span.trace_id, &span.span_id, span.sampled)));
             let (device, session) = self.read(|s| (s.device_id.clone(), s.session_id.clone()));
             let baggage: Vec<String> = [("tasalio.device_id", device), ("tasalio.session_id", session)]
                 .into_iter()
@@ -1345,6 +1392,24 @@ mod tests {
         }
         let want = format!("tasalio-rust/{}", crate::VERSION);
         assert!(seen.iter().all(|(_, agent)| agent.as_deref() == Some(want.as_str())), "{seen:?}");
+    }
+
+    #[test]
+    fn check_ins_carry_the_token_not_the_key() {
+        let keyed = Arc::new(Mutex::new(Vec::new()));
+        let log = keyed.clone();
+        let client = Client::new(Options::new().key("tsl_sk_test").host("http://ingest.test").transport(
+            move |req: HttpRequest| {
+                lock(&log).push((req.url, req.headers.iter().any(|h| h.0 == "X-Tasalio-Key")));
+                crate::HttpResponse { status: 202, ..Default::default() }
+            },
+        ));
+        client.track("signed_up", ());
+        client.check_in("nightly", CheckIn::Start, Some("run-1"));
+        assert!(client.flush(Some(Duration::from_secs(5))));
+        for (url, key) in lock(&keyed).iter() {
+            assert_eq!(*key, !url.contains("/v1/check-ins/"), "{url}");
+        }
     }
 
     #[test]

@@ -20,6 +20,10 @@ pub(crate) fn parse_traceparent(header: &str) -> Option<(String, String, bool)> 
     Some((trace.to_lowercase(), span.to_lowercase(), flags & 1 == 1))
 }
 
+pub(crate) fn traceparent(trace_id: &str, span_id: &str, sampled: bool) -> String {
+    format!("00-{trace_id}-{span_id}-{}", if sampled { "01" } else { "00" })
+}
+
 /// `tasalio.device_id` and `tasalio.session_id` from a `baggage` header, still unvalidated.
 pub(crate) fn parse_baggage(header: &str) -> (Option<String>, Option<String>) {
     let mut out = (None, None);
@@ -91,22 +95,24 @@ pub(crate) struct SpanData {
     pub attributes: Map<String, Value>,
     pub sampled: bool,
     pub error: bool,
+    pub ok: bool,
     pub trace: Option<crate::scope::Trace>,
 }
 
 impl SpanData {
     #[cfg(feature = "tracing")]
-    pub(crate) fn child(&self, name: String, kind: u8) -> SpanData {
+    pub(crate) fn child(&self) -> SpanData {
         SpanData {
             trace_id: self.trace_id.clone(),
             span_id: util::hex_id(8),
             parent: Some(self.span_id.clone()),
-            name,
-            kind,
+            name: String::new(),
+            kind: INTERNAL,
             start: util::now_nanos(),
             attributes: Map::new(),
             sampled: self.sampled,
             error: false,
+            ok: false,
             trace: self.trace.clone(),
         }
     }
@@ -120,7 +126,7 @@ impl SpanData {
             "startTimeUnixNano": self.start.to_string(),
             "endTimeUnixNano": end.max(self.start).to_string(),
             "attributes": attributes(&self.attributes),
-            "status": { "code": if self.error { 2 } else { 0 } },
+            "status": { "code": if self.error { 2 } else if self.ok { 1 } else { 0 } },
         });
         if let Some(parent) = &self.parent {
             span["parentSpanId"] = json!(parent);

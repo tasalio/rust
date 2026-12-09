@@ -1,6 +1,6 @@
 [package]
 name = "tasalio"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -67,6 +67,10 @@ required-features = ["axum", "tracing"]
 [[test]]
 name = "sampler"
 required-features = ["axum", "tracing"]
+
+[[test]]
+name = "traces"
+required-features = ["tracing"]
 
 [[test]]
 name = "faults"

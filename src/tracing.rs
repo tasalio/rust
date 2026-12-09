@@ -1,5 +1,7 @@
 //! A `tracing-subscriber` layer: events at `INFO` and above become OTLP logs and breadcrumbs,
 //! spans become traces, and an `ERROR` event with an error field is also captured as an error.
+//! `otel.name`, `otel.kind` and `otel.status_code` on a span set its name, kind and status, as in
+//! `tracing-opentelemetry`.
 //!
 //! ```no_run
 //! use tracing_subscriber::prelude::*;
@@ -23,14 +25,30 @@ thread_local! {
     static ENTERED: std::cell::RefCell<Vec<Vec<Entry>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The layer for `client`. Events and spans below `INFO` are not sent.
+/// The layer for `client`. Events below `INFO` are not sent; spans of every level are, as far as
+/// the subscriber's filter lets them through and the trace is sampled.
 pub fn layer(client: &Client) -> TasalioLayer {
-    TasalioLayer { client: client.clone() }
+    TasalioLayer { client: client.clone(), logs: true, breadcrumbs: true }
 }
 
 #[derive(Clone, Debug)]
 pub struct TasalioLayer {
     client: Client,
+    logs: bool,
+    breadcrumbs: bool,
+}
+
+impl TasalioLayer {
+    /// Whether events become log records; on by default. Turn it off when logs leave another
+    /// way, such as stdout and a log shipper. Spans and errors are still sent.
+    pub fn logs(self, on: bool) -> Self {
+        TasalioLayer { logs: on, ..self }
+    }
+
+    /// Whether events become breadcrumbs on the next error; on by default.
+    pub fn breadcrumbs(self, on: bool) -> Self {
+        TasalioLayer { breadcrumbs: on, ..self }
+    }
 }
 
 #[derive(Default)]
@@ -39,20 +57,33 @@ struct Fields {
     attributes: Map<String, Value>,
     error: Option<Vec<Value>>,
     error_text: Option<String>,
+    name: Option<String>,
+    kind: Option<u8>,
+    status: Option<String>,
 }
 
 impl Fields {
     fn put(&mut self, field: &Field, value: Value) {
-        let name = field.name();
-        if name == "message" {
-            self.message = value.as_str().map(str::to_owned).or_else(|| Some(value.to_string()));
-            return;
+        let text = || value.as_str().map(str::to_owned);
+        match field.name() {
+            "message" => self.message = text().or_else(|| Some(value.to_string())),
+            "otel.name" => self.name = text(),
+            "otel.kind" => self.kind = value.as_str().and_then(kind),
+            "otel.status_code" => self.status = text(),
+            name => {
+                if matches!(name, "error" | "exception" | "err") && self.error_text.is_none() {
+                    self.error_text = text();
+                }
+                self.attributes.insert(name.to_owned(), value);
+            }
         }
-        if matches!(name, "error" | "exception" | "err") && self.error_text.is_none() {
-            self.error_text = value.as_str().map(str::to_owned);
-        }
-        self.attributes.insert(name.to_owned(), value);
     }
+}
+
+/// An `otel.kind` as OTLP's span kind.
+fn kind(name: &str) -> Option<u8> {
+    let kinds = ["internal", "server", "client", "producer", "consumer"];
+    kinds.iter().position(|k| k.eq_ignore_ascii_case(name)).map(|i| i as u8 + 1)
 }
 
 impl Visit for Fields {
@@ -100,6 +131,20 @@ impl TasalioLayer {
     fn scrubbed(&self, attributes: Map<String, Value>) -> Map<String, Value> {
         util::properties(Value::Object(attributes), &self.client.inner.config.opts.redacted_keys)
     }
+
+    fn apply(&self, fields: Fields, data: &mut SpanData) {
+        data.attributes.extend(self.scrubbed(fields.attributes));
+        if let Some(name) = fields.name {
+            data.name = name;
+        }
+        if let Some(kind) = fields.kind {
+            data.kind = kind;
+        }
+        if let Some(code) = fields.status {
+            data.error = code.eq_ignore_ascii_case("error");
+            data.ok = code.eq_ignore_ascii_case("ok");
+        }
+    }
 }
 
 impl<S> Layer<S> for TasalioLayer
@@ -107,29 +152,25 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        if level(attrs.metadata().level()) < Level::Info || ours() {
+        if ours() {
             return;
         }
         let Some(span) = ctx.span(id) else { return };
-        let name = attrs.metadata().name().to_owned();
-        let parent = span
-            .scope()
-            .skip(1)
-            .find_map(|p| p.extensions().get::<SpanData>().map(|d| d.child(name.clone(), INTERNAL)));
+        let parent = span.scope().skip(1).find_map(|p| p.extensions().get::<SpanData>().map(SpanData::child));
         let live = self.client.live_for("traces").is_some();
-        let fields = || {
-            let mut fields = Fields::default();
-            if live {
-                attrs.record(&mut fields);
-            }
-            self.scrubbed(fields.attributes)
-        };
+        let mut fields = Fields::default();
+        if live && parent.as_ref().is_none_or(|p| p.sampled) {
+            attrs.record(&mut fields);
+        }
+        let name = fields.name.take().unwrap_or_else(|| attrs.metadata().name().to_owned());
         let mut data = match parent {
-            Some(child) if child.sampled => SpanData { attributes: fields(), ..child },
-            Some(child) => child,
-            None => self.client.begin_span(name, INTERNAL, fields),
+            Some(child) => SpanData { name, ..child },
+            None => self.client.begin_span(name, INTERNAL, || self.scrubbed(std::mem::take(&mut fields.attributes))),
         };
         data.sampled &= live;
+        if data.sampled {
+            self.apply(fields, &mut data);
+        }
         span.extensions_mut().insert(data);
     }
 
@@ -156,16 +197,19 @@ where
         }
         let mut fields = Fields::default();
         values.record(&mut fields);
-        let scrubbed = self.scrubbed(fields.attributes);
         if let Some(data) = span.extensions_mut().get_mut::<SpanData>() {
-            data.attributes.extend(scrubbed);
+            self.apply(fields, data);
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
         let level = level(meta.level());
-        if level < Level::Info || meta.target().starts_with("tasalio") || ours() {
+        if level < Level::Info
+            || (level < Level::Error && !self.logs && !self.breadcrumbs)
+            || meta.target().starts_with("tasalio")
+            || ours()
+        {
             return;
         }
         let mut fields = Fields::default();
@@ -175,13 +219,17 @@ where
         let ids = span.as_ref().and_then(|s| {
             let mut ext = s.extensions_mut();
             let data = ext.get_mut::<SpanData>()?;
-            data.error |= level >= Level::Error;
+            data.error |= level >= Level::Error && !data.ok;
             Some((Some(data.trace_id.clone()), Some(data.span_id.clone())))
         });
         let client = &self.client;
         let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
-        client.log_record(level, &message, self.scrubbed(fields.attributes), trace_id, span_id);
-        client.add_breadcrumb(json!({ "category": meta.target(), "message": message, "level": level.as_str() }));
+        if self.logs {
+            client.log_record(level, &message, self.scrubbed(fields.attributes), trace_id, span_id);
+        }
+        if self.breadcrumbs {
+            client.add_breadcrumb(json!({ "category": meta.target(), "message": message, "level": level.as_str() }));
+        }
         if level >= Level::Error {
             let exceptions = match (fields.error, fields.error_text) {
                 (Some(exceptions), _) => Some(exceptions),

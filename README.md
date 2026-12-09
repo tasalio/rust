@@ -180,7 +180,9 @@ An error a handler returns that becomes a 5xx is reported with mechanism `framew
 
 ## tracing
 
-`tasalio::tracing::layer(&client)` sends `INFO` and above. To send less, filter that layer alone:
+`tasalio::tracing::layer(&client)` turns events at `INFO` and above into logs and breadcrumbs, and
+keeps spans of every level, so `DEBUG` spans for queries come along when your filter lets them
+through. To send less, filter that layer alone:
 
 ```rust,ignore
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
@@ -189,7 +191,21 @@ tracing_subscriber::registry()
     .init();
 ```
 
+When logs leave another way, such as JSON on stdout and a log shipper, keep spans and errors only
+with `layer(&tasalio).logs(false).breadcrumbs(false)`, and put `client.trace_ids()` on each line so
+it links to its trace.
+
+As in `tracing-opentelemetry`, `otel.name` names the span, `otel.kind` sets its kind (`server`,
+`client`, `producer`, `consumer`) and `otel.status_code` its status (`OK`, `ERROR`); each can be
+recorded later:
+
+```rust,ignore
+let span = tracing::info_span!("request", otel.name = %format!("GET {route}"), otel.kind = "server", otel.status_code = tracing::field::Empty);
+span.record("otel.status_code", "ERROR");
+```
+
 Spans from `start_span` and `outgoing` inside an entered `tracing` span are its children.
+`start_span_with(name, attributes, f)` adds attributes, which `traces_sampler` sees on a root span.
 Spans in an unsampled trace cost only their ids. Events from the SDK's own threads (hyper and
 reqwest log there) are never sent back.
 
@@ -202,7 +218,17 @@ tokio::spawn(tasalio::bind(async move { send_receipt().await }));
 ```
 
 Outside a request, `client.enter_scope(|| ..)` (or `enter_scope_async`) starts a fresh scope and
-trace for one unit of work, such as a queue message.
+trace for one unit of work, such as a queue message. To carry the request's trace into a job, store
+`client.traceparent()` with it and run the job in `continue_trace`:
+
+```rust,ignore
+queue.push(Job { traceparent: tasalio.traceparent(), ..job });
+// in the worker
+tasalio.continue_trace_async(&job.traceparent.unwrap_or_default(), async move { run(job).await }).await;
+```
+
+Create spans for the job inside the future, as `async move { .. }` does, so they start in the
+continued trace.
 
 ## Errors and panics
 
@@ -258,7 +284,7 @@ scheduler.add(Job::new_async("0 0 * * * *", |_, _| Box::pin(async {
 
 `heartbeat` (and `with_heartbeat` for blocking jobs) pings start, then ok or fail with the job's
 error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself. Pings never
-make the job wait.
+make the job wait. The token is a ping's only credential: pings carry no key.
 
 ## Flush and close
 
