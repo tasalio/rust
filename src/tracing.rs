@@ -110,13 +110,20 @@ where
             .scope()
             .skip(1)
             .find_map(|p| p.extensions().get::<SpanData>().map(|d| d.child(name.clone(), INTERNAL)));
-        let mut data = parent.unwrap_or_else(|| self.client.begin_span(name, INTERNAL));
-        data.sampled &= self.client.live_for("traces").is_some();
-        if data.sampled {
+        let live = self.client.live_for("traces").is_some();
+        let fields = || {
             let mut fields = Fields::default();
-            attrs.record(&mut fields);
-            data.attributes = self.scrubbed(fields.attributes);
-        }
+            if live {
+                attrs.record(&mut fields);
+            }
+            self.scrubbed(fields.attributes)
+        };
+        let mut data = match parent {
+            Some(child) if child.sampled => SpanData { attributes: fields(), ..child },
+            Some(child) => child,
+            None => self.client.begin_span(name, INTERNAL, fields),
+        };
+        data.sampled &= live;
         span.extensions_mut().insert(data);
     }
 

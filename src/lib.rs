@@ -24,7 +24,7 @@ pub mod tracing;
 
 pub use client::{CallOptions, CheckIn, Client, Outgoing};
 pub use json::{Map, ParseError, ToJson, Value};
-pub use options::{Level, Options};
+pub use options::{Level, Options, SamplingContext};
 pub use scope::ScopeFuture;
 pub use transport::{HttpRequest, HttpResponse};
 
@@ -36,7 +36,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 /// This crate's version, sent as `$lib_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The SDK spec version this crate implements.
-pub const SPEC: &str = "1.0.0";
+pub const SPEC: &str = "1.1.0";
 
 static GLOBAL: RwLock<Option<Client>> = RwLock::new(None);
 

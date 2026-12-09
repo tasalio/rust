@@ -65,6 +65,10 @@ name = "fixtures"
 required-features = ["axum", "tracing"]
 
 [[test]]
+name = "sampler"
+required-features = ["axum", "tracing"]
+
+[[test]]
 name = "faults"
 required-features = ["axum"]
 

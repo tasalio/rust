@@ -1,11 +1,12 @@
-use crate::Value;
 use crate::transport::{HttpRequest, HttpResponse};
+use crate::{Map, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 /// A `before*` hook: gets the record as JSON, returns it (changed or not), or `None` to drop it.
 pub(crate) type Hook = Arc<dyn Fn(Value) -> Option<Value> + Send + Sync>;
+pub(crate) type Sampler = Arc<dyn Fn(&SamplingContext) -> f64 + Send + Sync>;
 pub(crate) type Logger = Arc<dyn Fn(Level, &str) + Send + Sync>;
 pub(crate) type Transport = Arc<dyn Fn(HttpRequest) -> HttpResponse + Send + Sync>;
 #[cfg(feature = "reqwest")]
@@ -61,6 +62,16 @@ impl fmt::Display for Level {
     }
 }
 
+/// What [`Options::traces_sampler`] knows about a root span when it starts: its name and its
+/// attributes, such as `http.request.method`, `http.route` and `url.path` on a request, or the
+/// fields of a `tracing` span.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SamplingContext<'a> {
+    pub name: &'a str,
+    pub attributes: &'a Map<String, Value>,
+}
+
 /// Every option of the spec, set with builder methods:
 /// `Options::new().key("tsl_sk_...").release(tasalio::release!())`.
 ///
@@ -82,6 +93,7 @@ pub struct Options {
     pub(crate) error_sample_rate: Option<f64>,
     pub(crate) event_sample_rate: Option<f64>,
     pub(crate) traces_sample_rate: Option<f64>,
+    pub(crate) traces_sampler: Option<Sampler>,
     pub(crate) flush_at: usize,
     pub(crate) flush_interval_ms: u64,
     pub(crate) max_queue_size: usize,
@@ -124,6 +136,7 @@ impl Default for Options {
             error_sample_rate: None,
             event_sample_rate: None,
             traces_sample_rate: None,
+            traces_sampler: None,
             flush_at: 100,
             flush_interval_ms: 5000,
             max_queue_size: 1000,
@@ -192,6 +205,9 @@ setters! {
     event_sample_rate(v: f64) = Some(v);
     /// Decided at the root by trace id (`TASALIO_TRACES_SAMPLE_RATE`), default 1.
     traces_sample_rate(v: f64) = Some(v);
+    /// The rate, from 0 to 1, for each root span without an incoming `traceparent`, in place of
+    /// `traces_sample_rate`; still decided by trace id. Child spans follow their root.
+    traces_sampler(f: impl Fn(&SamplingContext) -> f64 + Send + Sync + 'static) = Some(Arc::new(f));
     /// Queued records that trigger a send, default 100.
     flush_at(v: usize) = v;
     /// Default 5000.

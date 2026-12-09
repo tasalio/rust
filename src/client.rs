@@ -1,5 +1,5 @@
 use crate::error;
-use crate::options::{Config, Diag, Level, Options};
+use crate::options::{Config, Diag, Level, Options, SamplingContext};
 use crate::scope::{self, Entry, Scope, ScopeFuture, Trace};
 use crate::trace::{self, SpanData};
 use crate::transport::{HttpRequest, Kind, Sender, Shared};
@@ -791,22 +791,36 @@ impl Client {
             Some((trace_id, parent, sampled)) => Trace { trace_id, sampled, remote_parent: Some(parent), spans },
             None => {
                 let trace_id = util::hex_id(16);
-                let rate =
-                    self.rate(self.shared().as_deref(), self.inner.config.traces_sample_rate, "/traces_sample_rate");
-                Trace { sampled: util::sample_hash(&trace_id) < rate, trace_id, remote_parent: None, spans }
+                let sampled = self.trace_sampled(&trace_id, self.inner.config.traces_sample_rate);
+                Trace { sampled, trace_id, remote_parent: None, spans }
             }
         }
     }
 
-    pub(crate) fn begin_span(&self, name: String, kind: u8) -> SpanData {
+    fn trace_sampled(&self, trace_id: &str, rate: Option<f64>) -> bool {
+        util::sample_hash(trace_id) < self.rate(self.shared().as_deref(), rate, "/traces_sample_rate")
+    }
+
+    pub(crate) fn begin_span(
+        &self,
+        name: String,
+        kind: u8,
+        attributes: impl FnOnce() -> Map<String, Value>,
+    ) -> SpanData {
         let entry = scope::entry(self);
-        let (trace, parent) = match entry.and_then(|e| Some((e.trace?, e.span))) {
+        let (mut trace, parent) = match entry.and_then(|e| Some((e.trace?, e.span))) {
             Some((trace, span)) => {
                 let parent = span.or_else(|| trace.remote_parent.clone());
                 (trace, parent)
             }
             None => (self.new_trace(None), None),
         };
+        let sampler = self.opts().traces_sampler.as_ref().filter(|_| parent.is_none());
+        let attributes = if sampler.is_some() || trace.sampled { attributes() } else { Map::new() };
+        if let Some(sampler) = sampler {
+            let rate = sampler(&SamplingContext { name: &name, attributes: &attributes }).clamp(0.0, 1.0);
+            trace.sampled = self.trace_sampled(&trace.trace_id, Some(rate));
+        }
         SpanData {
             trace_id: trace.trace_id.clone(),
             span_id: util::hex_id(8),
@@ -814,7 +828,7 @@ impl Client {
             name,
             kind,
             start: util::now_nanos(),
-            attributes: Map::new(),
+            attributes,
             sampled: trace.sampled,
             error: false,
             trace: Some(trace),
@@ -861,7 +875,7 @@ impl Client {
 
     /// A span around `f`, a child of the active span. Returns what `f` returns.
     pub fn start_span<R>(&self, name: &str, f: impl FnOnce() -> R) -> R {
-        let span = self.begin_span(name.to_owned(), trace::INTERNAL);
+        let span = self.begin_span(name.to_owned(), trace::INTERNAL, Map::new);
         let ctx = self.span_ctx(&span);
         scope::run(ctx, move || {
             let _guard = SpanGuard { client: self.clone(), span: Some(span) };
@@ -871,7 +885,7 @@ impl Client {
 
     /// The async form of [`start_span`](Self::start_span).
     pub fn start_span_async<F: Future>(&self, name: &str, future: F) -> ScopeFuture<impl Future<Output = F::Output>> {
-        let span = self.begin_span(name.to_owned(), trace::INTERNAL);
+        let span = self.begin_span(name.to_owned(), trace::INTERNAL, Map::new);
         let ctx = self.span_ctx(&span);
         let guard = SpanGuard { client: self.clone(), span: Some(span) };
         ScopeFuture::new(ctx, async move {
@@ -883,11 +897,12 @@ impl Client {
     /// Starts a `CLIENT` span for an outgoing request made with any HTTP client. Add
     /// [`Outgoing::headers`] to the request, then call [`Outgoing::finish`] with the status.
     pub fn outgoing(&self, method: &str, url: &str) -> Outgoing {
-        let mut span = self.begin_span(method.to_uppercase(), trace::CLIENT);
-        let host = trace::host_of(url).to_owned();
-        span.attributes.insert("http.request.method".into(), json!(method.to_uppercase()));
-        span.attributes.insert("url.full".into(), json!(trace::without_query(url)));
-        span.attributes.insert("server.address".into(), json!(host));
+        let (method, host) = (method.to_uppercase(), trace::host_of(url).to_owned());
+        let span = self.begin_span(method.clone(), trace::CLIENT, || {
+            let attributes =
+                [("http.request.method", &*method), ("url.full", trace::without_query(url)), ("server.address", &host)];
+            attributes.into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect()
+        });
         let targeted = self.opts().trace_propagation_targets.iter().any(|t| {
             let t = t.trim().to_lowercase();
             !t.is_empty() && (host == t || host.ends_with(&format!(".{t}")))
@@ -944,15 +959,16 @@ impl Client {
                 scope.route = route.map(str::to_owned);
             }
             let name = route.map_or_else(|| method.to_owned(), |r| format!("{method} {r}"));
-            let mut span = self.begin_span(name, trace::SERVER);
-            span.attributes.insert("http.request.method".into(), json!(method));
-            if let Some(route) = route {
-                span.attributes.insert("http.route".into(), json!(route));
-            }
-            span.attributes.insert("url.path".into(), json!(path));
-            if let Some((_, host)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")) {
-                span.attributes.insert("server.address".into(), json!(trace::host_of(host)));
-            }
+            let host = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, h)| trace::host_of(h));
+            let span = self.begin_span(name, trace::SERVER, || {
+                let attributes = [
+                    ("http.request.method", Some(method)),
+                    ("http.route", route),
+                    ("url.path", Some(path)),
+                    ("server.address", host),
+                ];
+                attributes.into_iter().filter_map(|(k, v)| Some((k.to_owned(), json!(v?)))).collect()
+            });
             RequestUnit { ctx: self.span_ctx(&span), client: self.clone(), span: Some(span), status: None }
         })
     }

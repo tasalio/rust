@@ -285,6 +285,7 @@ what the code leaves out; code wins over the environment.
 | `service` | the executable's name | `service.name` on logs and spans |
 | `errors`, `events`, `logs`, `traces` | `true` | Turn a product off |
 | `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
+| `traces_sampler` | | A rate for each root span from its name and attributes, in place of `traces_sample_rate` |
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
 | `max_queue_size` | `1000` | Records kept per endpoint while the host is down; the oldest go first |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request; `close()` and the flush after a panic |
@@ -303,6 +304,20 @@ what the code leaves out; code wins over the environment.
 
 With `debug(true)` (or `TASALIO_DEBUG=1`) the SDK explains each drop, hold and retry. Without it,
 it warns at most once a minute per cause.
+
+### Sampling by route
+
+`traces_sampler` is asked once for each root span, with its name and attributes: on a request
+`http.request.method`, `http.route` and `url.path`, on a `tracing` span its fields. The rate it
+returns replaces `traces_sample_rate` for that trace; a span with an incoming `traceparent`
+follows that instead. Ingest routes at 1%, everything else in full:
+
+```rust,no_run
+let options = tasalio::Options::new().traces_sampler(|ctx| {
+    let route = ctx.attributes.get("http.route").and_then(|r| r.as_str()).unwrap_or("");
+    if route.starts_with("/v1/") || route.starts_with("/api/{project_id}/") { 0.01 } else { 1.0 }
+});
+```
 
 ## Overhead
 
