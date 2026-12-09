@@ -1,0 +1,264 @@
+{
+    "$comment": "What leaves an SDK about a request and a URL (SPEC section 19).",
+    "version": 1,
+    "$notes": {
+        "headers": "`in` is an incoming request's headers; `out` is what the SDK sends with `sendDefaultPii` and `redactedKeys` as given. Header names compare case-insensitively.",
+        "path": "A request path with no known route: `out` is what `url.path` and the error's request path carry.",
+        "url": "A span or breadcrumb URL, or a referer: `out` is what is sent."
+    },
+    "cases": [
+        {
+            "name": "request headers: only the seven safe ones by default",
+            "capability": "server",
+            "kind": "headers",
+            "sendDefaultPii": false,
+            "in": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/48213/pay?token=abc#top",
+                "Authorization": "Bearer eyJhbGciOi",
+                "Cookie": "tsl_did=d1; sessionid=s1",
+                "X-Api-Key": "k_live_1",
+                "X-Auth-Token": "t1",
+                "X-CSRF-Token": "c1",
+                "X-Tasalio-Key": "tsl_sk_1",
+                "X-Sentry-Auth": "Sentry sentry_key=1",
+                "Bugsnag-Api-Key": "b1",
+                "X-Hub-Signature-256": "sha256=1",
+                "Stripe-Signature": "t=1,v1=2",
+                "X-Forwarded-For": "203.0.113.7",
+                "X-Real-IP": "203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.7",
+                "True-Client-IP": "203.0.113.7",
+                "Fastly-Client-IP": "203.0.113.7",
+                "X-Request-Id": "req-1"
+            },
+            "out": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/*/pay"
+            }
+        },
+        {
+            "name": "request headers: sendDefaultPii sends the rest with sensitive names filtered",
+            "capability": "server",
+            "kind": "headers",
+            "sendDefaultPii": true,
+            "in": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/48213/pay?token=abc#top",
+                "Authorization": "Bearer eyJhbGciOi",
+                "Cookie": "tsl_did=d1; sessionid=s1",
+                "X-Api-Key": "k_live_1",
+                "X-Auth-Token": "t1",
+                "X-CSRF-Token": "c1",
+                "X-Tasalio-Key": "tsl_sk_1",
+                "X-Sentry-Auth": "Sentry sentry_key=1",
+                "Bugsnag-Api-Key": "b1",
+                "X-Hub-Signature-256": "sha256=1",
+                "Stripe-Signature": "t=1,v1=2",
+                "X-Forwarded-For": "203.0.113.7",
+                "X-Real-IP": "203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.7",
+                "True-Client-IP": "203.0.113.7",
+                "Fastly-Client-IP": "203.0.113.7",
+                "X-Request-Id": "req-1"
+            },
+            "out": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/*/pay",
+                "Authorization": "[Filtered]",
+                "Cookie": "[Filtered]",
+                "X-Api-Key": "[Filtered]",
+                "X-Auth-Token": "[Filtered]",
+                "X-CSRF-Token": "[Filtered]",
+                "X-Tasalio-Key": "[Filtered]",
+                "X-Sentry-Auth": "[Filtered]",
+                "Bugsnag-Api-Key": "[Filtered]",
+                "X-Hub-Signature-256": "[Filtered]",
+                "Stripe-Signature": "[Filtered]",
+                "X-Forwarded-For": "203.0.113.7",
+                "X-Real-IP": "203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.7",
+                "True-Client-IP": "203.0.113.7",
+                "Fastly-Client-IP": "203.0.113.7",
+                "X-Request-Id": "req-1"
+            }
+        },
+        {
+            "name": "request headers: redactedKeys filters a header too",
+            "capability": "server",
+            "kind": "headers",
+            "sendDefaultPii": true,
+            "redactedKeys": [
+                "request id"
+            ],
+            "in": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/48213/pay?token=abc#top",
+                "Authorization": "Bearer eyJhbGciOi",
+                "Cookie": "tsl_did=d1; sessionid=s1",
+                "X-Api-Key": "k_live_1",
+                "X-Auth-Token": "t1",
+                "X-CSRF-Token": "c1",
+                "X-Tasalio-Key": "tsl_sk_1",
+                "X-Sentry-Auth": "Sentry sentry_key=1",
+                "Bugsnag-Api-Key": "b1",
+                "X-Hub-Signature-256": "sha256=1",
+                "Stripe-Signature": "t=1,v1=2",
+                "X-Forwarded-For": "203.0.113.7",
+                "X-Real-IP": "203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.7",
+                "True-Client-IP": "203.0.113.7",
+                "Fastly-Client-IP": "203.0.113.7",
+                "X-Request-Id": "req-1"
+            },
+            "out": {
+                "Accept": "application/json",
+                "Accept-Language": "nl-NL,nl;q=0.9",
+                "Content-Type": "application/json",
+                "Content-Length": "42",
+                "Host": "app.example.com",
+                "User-Agent": "Mozilla/5.0",
+                "Referer": "https://app.example.com/invoices/*/pay",
+                "Authorization": "[Filtered]",
+                "Cookie": "[Filtered]",
+                "X-Api-Key": "[Filtered]",
+                "X-Auth-Token": "[Filtered]",
+                "X-CSRF-Token": "[Filtered]",
+                "X-Tasalio-Key": "[Filtered]",
+                "X-Sentry-Auth": "[Filtered]",
+                "Bugsnag-Api-Key": "[Filtered]",
+                "X-Hub-Signature-256": "[Filtered]",
+                "Stripe-Signature": "[Filtered]",
+                "X-Forwarded-For": "203.0.113.7",
+                "X-Real-IP": "203.0.113.7",
+                "CF-Connecting-IP": "203.0.113.7",
+                "True-Client-IP": "203.0.113.7",
+                "Fastly-Client-IP": "203.0.113.7",
+                "X-Request-Id": "[Filtered]"
+            }
+        },
+        {
+            "name": "path: ids become *",
+            "capability": "server",
+            "kind": "path",
+            "in": "/users/42/orders/7",
+            "out": "/users/*/orders/*"
+        },
+        {
+            "name": "path: a uuid",
+            "capability": "server",
+            "kind": "path",
+            "in": "/invoices/3f2504e0-4f89-11d3-9a0c-0305e82c3301",
+            "out": "/invoices/*"
+        },
+        {
+            "name": "path: a key in the path",
+            "capability": "server",
+            "kind": "path",
+            "in": "/reset/tsl_sk_8f3a9c2e1b7d4f60",
+            "out": "/reset/*"
+        },
+        {
+            "name": "path: an email",
+            "capability": "server",
+            "kind": "path",
+            "in": "/u/dana@example.com/profile",
+            "out": "/u/*/profile"
+        },
+        {
+            "name": "path: a percent-encoded email",
+            "capability": "server",
+            "kind": "path",
+            "in": "/u/dana%40example.com",
+            "out": "/u/*"
+        },
+        {
+            "name": "path: hex without digits",
+            "capability": "server",
+            "kind": "path",
+            "in": "/commits/deadbeefcafebabedeadbeef",
+            "out": "/commits/*"
+        },
+        {
+            "name": "path: words stay",
+            "capability": "server",
+            "kind": "path",
+            "in": "/blog/getting-started-with-tasalio-tracing",
+            "out": "/blog/getting-started-with-tasalio-tracing"
+        },
+        {
+            "name": "path: short segments with digits stay",
+            "capability": "server",
+            "kind": "path",
+            "in": "/v1/batch/report-2026.pdf",
+            "out": "/v1/batch/report-2026.pdf"
+        },
+        {
+            "name": "path: query and fragment go",
+            "capability": "server",
+            "kind": "path",
+            "in": "/search?q=secret#top",
+            "out": "/search"
+        },
+        {
+            "name": "path: the root",
+            "capability": "server",
+            "kind": "path",
+            "in": "/",
+            "out": "/"
+        },
+        {
+            "name": "url: userinfo, a token segment, query and fragment go",
+            "capability": "common",
+            "kind": "url",
+            "in": "https://user:pass@api.example.com/bot123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/sendMessage?chat_id=1#x",
+            "out": "https://api.example.com/*/sendMessage"
+        },
+        {
+            "name": "url: the port stays",
+            "capability": "common",
+            "kind": "url",
+            "in": "https://api.example.com:8443/v1/charges/ch_3NqLk2Ab9xYz0123",
+            "out": "https://api.example.com:8443/v1/charges/*"
+        },
+        {
+            "name": "url: nothing to reduce",
+            "capability": "common",
+            "kind": "url",
+            "in": "http://localhost:3000/health",
+            "out": "http://localhost:3000/health"
+        },
+        {
+            "name": "url: a relative URL",
+            "capability": "common",
+            "kind": "url",
+            "in": "/api/orders/981?expand=items",
+            "out": "/api/orders/*"
+        }
+    ]
+}

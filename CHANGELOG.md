@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+Implements Tasalio SDK spec 1.3.0. A privacy fix: upgrade.
+
+- Only seven request headers are sent by default: `accept`, `accept-language`, `content-length`, `content-type`, `host`, `referer` and `user-agent`. Before, every header but `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, `Forwarded`, `X-Forwarded-For` and `X-Real-IP` went with errors, so an app's own keys (`X-Api-Key`, signature headers) and IP headers such as `CF-Connecting-IP` were sent. With `send_default_pii(true)` every header goes, with names holding `auth`, `token`, `key`, `secret`, `signature`, `cookie` and the like filtered.
+- A request's `url.path` and its error's request URL are the route template; without a route, ids, emails and token-like segments become `*`.
+- An outgoing span's `url.full` loses its userinfo and has the same segments reduced; `referer` too.
+
 ## 0.2.1
 
 Implements Tasalio SDK spec 1.2.0.

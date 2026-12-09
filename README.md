@@ -156,7 +156,10 @@ Each request gets its own scope: user, tags and breadcrumbs set in a handler sta
 The layer reads `traceparent` and `baggage` (`tasalio.device_id`, `tasalio.session_id`), then the
 `tsl_did` and `tsl_ses` cookies, so a visitor's device and session from the browser SDK reach your
 server's errors and events. A panic in a handler is reported unhandled; a 5xx answer marks the span
-as an error. The layer works inside or outside `tower_http::trace::TraceLayer`.
+as an error. Of the request's headers only `accept`, `accept-language`, `content-length`,
+`content-type`, `host`, `referer` and `user-agent` are sent, unless `send_default_pii` is on. The
+path is sent as its route (`/users/{id}`); without one, ids, emails and token-like segments become
+`*`. Outgoing URLs lose their userinfo and query, and are reduced the same way. The layer works inside or outside `tower_http::trace::TraceLayer`.
 
 ## Actix
 
@@ -316,7 +319,7 @@ what the code leaves out; code wins over the environment.
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
 | `max_queue_size` | `1000` | Records kept per endpoint while the host is down; the oldest go first |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request; `close()` and the flush after a panic |
-| `send_default_pii` | `false` | Keep auth, cookie and IP headers in request data |
+| `send_default_pii` | `false` | Send every request header, not only the seven safe ones; names holding `auth`, `token`, `key`, `secret`, `signature`, `cookie` and the like stay `[Filtered]` |
 | `attach_stacktrace` | `false` | A stack on `capture_error`, `capture_message` and tracing errors |
 | `in_app_include`, `in_app_exclude` | | Function path prefixes that are (or are not) your code |
 | `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |

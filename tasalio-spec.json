@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.2.0",
+  "spec": "1.3.0",
   "lib": "tasalio-rust",
   "runtimes": [
     "server"

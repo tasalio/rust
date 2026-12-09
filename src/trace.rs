@@ -68,6 +68,28 @@ pub(crate) fn without_query(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
+/// A path without its query, with ids, emails and token-like segments as `*` (SPEC section 19).
+pub(crate) fn reduce_path(path: &str) -> String {
+    let segments = without_query(path).split('/').map(|segment| {
+        let s = util::percent_decode(segment);
+        let long = s.chars().count() >= 16;
+        let id = (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            || s.contains('@')
+            || (long
+                && (s.bytes().any(|b| b.is_ascii_digit()) || s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')));
+        if id { "*" } else { segment }
+    });
+    segments.collect::<Vec<_>>().join("/")
+}
+
+/// A URL without userinfo, query and fragment, its path reduced.
+pub(crate) fn reduce_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return reduce_path(url) };
+    let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}://{host}{}", reduce_path(path))
+}
+
 /// One OTLP `KeyValue`.
 pub(crate) fn attribute(key: &str, value: &Value) -> Value {
     let value = match value {
@@ -147,5 +169,18 @@ mod tests {
         assert_eq!(parse_baggage("other=1, tasalio.device_id=d%207;p=1"), (Some("d 7".into()), None));
         assert_eq!(parse_cookies("a=b; tsl_ses=s-9.1.2"), (None, Some("s-9".into())));
         assert_eq!(host_of("https://user@api.internal:8443/x?y"), "api.internal");
+    }
+
+    #[test]
+    fn privacy_fixture() {
+        let cases: Value = include_str!("../spec/fixtures/privacy.json").parse().unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let (input, out) = (case["in"].as_str(), case["out"].as_str());
+            match case["kind"].as_str() {
+                Some("path") => assert_eq!(Some(reduce_path(input.unwrap()).as_str()), out, "{}", case["name"]),
+                Some("url") => assert_eq!(Some(reduce_url(input.unwrap()).as_str()), out, "{}", case["name"]),
+                _ => {}
+            }
+        }
     }
 }

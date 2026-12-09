@@ -950,7 +950,7 @@ impl Client {
         let (method, host) = (method.to_uppercase(), trace::host_of(url).to_owned());
         let span = self.begin_span(method.clone(), trace::CLIENT, || {
             let attributes =
-                [("http.request.method", &*method), ("url.full", trace::without_query(url)), ("server.address", &host)];
+                [("http.request.method", &*method), ("url.full", &trace::reduce_url(url)), ("server.address", &host)];
             attributes.into_iter().map(|(k, v)| (k.to_owned(), json!(v))).collect()
         });
         let targeted = self.opts().trace_propagation_targets.iter().any(|t| {
@@ -983,26 +983,13 @@ impl Client {
     ) -> RequestUnit {
         scope::run(scope::with_entry(Entry { trace: None, ..self.fresh() }), || {
             self.scope_from_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            let pii = self.opts().send_default_pii;
-            let private = [
-                "authorization",
-                "cookie",
-                "set-cookie",
-                "x-forwarded-for",
-                "x-real-ip",
-                "forwarded",
-                "proxy-authorization",
-            ];
-            let kept: Map<String, Value> = headers
-                .iter()
-                .filter(|(k, _)| pii || !private.contains(&k.to_lowercase().as_str()))
-                .take(50)
-                .map(|(k, v)| (util::truncate(k, 128), json!(util::truncate(v, 1024))))
-                .collect();
+            let kept = request_headers(headers, self.opts().send_default_pii, &self.opts().redacted_keys);
+            let path = route.map_or_else(|| trace::reduce_path(path), str::to_owned);
+            let path = util::truncate(&path, 1024);
             {
                 let scope = self.scope();
                 let mut scope = lock(&scope);
-                scope.request = Some(json!({ "method": method, "url": util::truncate(path, 1024), "headers": kept }));
+                scope.request = Some(json!({ "method": method, "url": path, "headers": kept }));
                 scope.route = route.map(str::to_owned);
             }
             let name = route.map_or_else(|| method.to_owned(), |r| format!("{method} {r}"));
@@ -1011,7 +998,7 @@ impl Client {
                 let attributes = [
                     ("http.request.method", Some(method)),
                     ("http.route", route),
-                    ("url.path", Some(path)),
+                    ("url.path", Some(path.as_str())),
                     ("server.address", host),
                 ];
                 attributes.into_iter().filter_map(|(k, v)| Some((k.to_owned(), json!(v?)))).collect()
@@ -1306,6 +1293,48 @@ impl Drop for Beat {
     }
 }
 
+const SAFE_HEADERS: [&str; 7] =
+    ["accept", "accept-language", "content-length", "content-type", "host", "referer", "user-agent"];
+const SENSITIVE_HEADER_TERMS: [&str; 19] = [
+    "auth",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "key",
+    "jwt",
+    "bearer",
+    "sso",
+    "saml",
+    "csrf",
+    "xsrf",
+    "credential",
+    "session",
+    "sid",
+    "identity",
+    "signature",
+    "cookie",
+];
+
+/// The request headers SPEC section 19 lets out: seven safe ones, or with `send_default_pii`
+/// every one, sensitive names filtered.
+fn request_headers(headers: &[(String, String)], pii: bool, redacted: &[String]) -> Map<String, Value> {
+    let headers = headers.iter().map(|(k, v)| (k, k.to_lowercase(), v));
+    let sent = headers.filter(|(_, name, _)| pii || SAFE_HEADERS.contains(&name.as_str())).take(50);
+    sent.map(|(key, name, value)| {
+        let value = match name.as_str() {
+            "referer" => trace::reduce_url(value),
+            name if SENSITIVE_HEADER_TERMS.iter().any(|t| name.contains(t)) || util::redacted(key, redacted) => {
+                "[Filtered]".into()
+            }
+            _ => value.clone(),
+        };
+        (util::truncate(key, 128), json!(util::truncate(&value, 1024)))
+    })
+    .collect()
+}
+
 /// Normalises trait operations as `fixtures/traits.json` says: `(set, set_once, unset, drops)`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn traits(
@@ -1392,6 +1421,22 @@ mod tests {
         }
         let want = format!("tasalio-rust/{}", crate::VERSION);
         assert!(seen.iter().all(|(_, agent)| agent.as_deref() == Some(want.as_str())), "{seen:?}");
+    }
+
+    #[test]
+    fn privacy_fixture_headers() {
+        let cases: Value = include_str!("../spec/fixtures/privacy.json").parse().unwrap();
+        for case in cases["cases"].as_array().unwrap().iter().filter(|c| c["kind"] == json!("headers")) {
+            let Value::Object(input) = &case["in"] else { panic!() };
+            let headers: Vec<(String, String)> =
+                input.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect();
+            let redacted: Vec<String> = case["redactedKeys"]
+                .as_array()
+                .map(|a| a.iter().map(|k| k.as_str().unwrap().to_owned()).collect())
+                .unwrap_or_default();
+            let sent = request_headers(&headers, case["sendDefaultPii"] == json!(true), &redacted);
+            assert_eq!(Value::Object(sent), case["out"], "{}", case["name"]);
+        }
     }
 
     #[test]
