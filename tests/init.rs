@@ -1,23 +1,25 @@
-//! A second `init` returns the first client, and only the first guard closes it. One test, since
-//! the global client is process-wide.
+//! A second `init` returns the first client, and only the first guard closes it; once it is
+//! closed, `init` builds a new one. One test, since the global client is process-wide.
 
 mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tasalio::{HttpRequest, HttpResponse, Level, Options};
 
-#[test]
-fn only_the_first_guard_closes_the_global_client() {
-    let bodies: Arc<Mutex<String>> = Arc::default();
+fn options(bodies: &Arc<Mutex<String>>) -> Options {
     let seen = bodies.clone();
-    let first = tasalio::init(
-        Options::new().key("tsl_sk_test").host("http://ingest.test").flush_interval_ms(60_000).transport(
-            move |req: HttpRequest| {
-                seen.lock().unwrap().push_str(&common::text(&req.body));
-                HttpResponse { status: 202, ..Default::default() }
-            },
-        ),
-    );
+    Options::new().key("tsl_sk_test").host("http://ingest.test").flush_interval_ms(60_000).transport(
+        move |req: HttpRequest| {
+            seen.lock().unwrap().push_str(&common::text(&req.body));
+            HttpResponse { status: 202, ..Default::default() }
+        },
+    )
+}
+
+#[test]
+fn the_global_client_has_one_owner_and_init_replaces_a_closed_one() {
+    let bodies: Arc<Mutex<String>> = Arc::default();
+    let first = tasalio::init(options(&bodies));
 
     let second = tasalio::init(Options::new().enabled(false));
     second.track("through_the_second_guard", ());
@@ -31,4 +33,12 @@ fn only_the_first_guard_closes_the_global_client() {
 
     drop(first);
     assert!(tasalio::client().capture_message("closed", Level::Error).is_none());
+
+    let later: Arc<Mutex<String>> = Arc::default();
+    let third = tasalio::init(options(&later));
+    tasalio::client().track("after_a_new_init", ());
+    assert!(third.flush(Some(Duration::from_secs(5))));
+    assert!(later.lock().unwrap().contains("after_a_new_init"));
+    drop(third);
+    assert!(tasalio::client().capture_message("closed again", Level::Error).is_none());
 }

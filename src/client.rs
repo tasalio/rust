@@ -1061,6 +1061,11 @@ impl Client {
         }
     }
 
+    /// A close under way counts: it holds the lock through the final flush.
+    pub(crate) fn is_closed(&self) -> bool {
+        !matches!(self.inner.closed.try_lock().as_deref(), Ok(None))
+    }
+
     /// Final flush, then stops for good. Every call returns the first call's outcome.
     pub fn close(&self, timeout: Option<Duration>) -> bool {
         let mut closed = lock(&self.inner.closed);

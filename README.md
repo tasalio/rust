@@ -66,7 +66,8 @@ fn main() {
 
 `init` installs the panic hook and returns a guard: keep it alive for the life of `main`. Anywhere
 else, `tasalio::client()` returns the client of the current request, or the global one. A second
-`init` warns and returns the first client, in a guard that closes nothing.
+`init` warns and returns the first client, in a guard that closes nothing; once that client is
+closed, `init` builds a new one.
 
 Use the secret key (`tsl_sk_`). With the public key (`tsl_pk_`) only events and errors are sent, and
 logs and traces stay off. Without a key the SDK logs one error and does nothing.

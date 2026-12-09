@@ -30,15 +30,19 @@ pub use transport::{HttpRequest, HttpResponse};
 
 use client::{Captured, Stack};
 use std::future::Future;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// This crate's version, sent as `$lib_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The SDK spec version this crate implements.
 pub const SPEC: &str = "1.0.0";
 
-static GLOBAL: OnceLock<Client> = OnceLock::new();
+static GLOBAL: RwLock<Option<Client>> = RwLock::new(None);
+
+fn global() -> Option<Client> {
+    GLOBAL.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Closes its client when dropped, so a `main` that returns or panics sends what is queued.
 /// Keep it alive for the life of the program: `let _tasalio = tasalio::init(..);`.
@@ -63,19 +67,21 @@ impl Drop for Guard {
 }
 
 /// Builds the global client, reachable with [`client()`], and installs the panic hook.
-/// A second call warns and returns the first client, in a guard that does not close it.
+/// A second call warns and returns the first client, in a guard that does not close it. Once
+/// that client is closed, a call builds a new one.
 pub fn init(options: Options) -> Guard {
-    let mut fresh = false;
-    let client = GLOBAL.get_or_init(|| {
-        fresh = true;
-        Client::new(options)
-    });
-    if !fresh {
-        client.inner.diag.log(Level::Warn, "second_init", "tasalio::init was called twice; the first client is kept");
-    } else if client.inner.config.opts.default_integrations {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _init = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(first) = global().filter(|client| !client.is_closed()) {
+        first.inner.diag.log(Level::Warn, "second_init", "tasalio::init was called twice; the first client is kept");
+        return Guard(first, false);
+    }
+    let client = Client::new(options);
+    if client.inner.config.opts.default_integrations {
         install_panic_hook();
     }
-    Guard(client.clone(), fresh)
+    *GLOBAL.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
+    Guard(client, true)
 }
 
 /// The client of the current unit of work, else the global one. Before [`init`] it returns an
@@ -84,8 +90,8 @@ pub fn client() -> Client {
     if let Some(client) = scope::last_client() {
         return client;
     }
-    if let Some(client) = GLOBAL.get() {
-        return client.clone();
+    if let Some(client) = global() {
+        return client;
     }
     static WARNED: AtomicBool = AtomicBool::new(false);
     static INERT: OnceLock<Client> = OnceLock::new();
@@ -136,7 +142,7 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
     let message = error::panic_message(info.payload());
     let mut clients: Vec<Client> = scope::current().into_iter().map(|e| e.client).collect();
     if clients.is_empty() {
-        clients.extend(GLOBAL.get().cloned());
+        clients.extend(global());
     }
     let call = CallOptions { handled: Some(false), ..CallOptions::default() };
     for client in clients {
