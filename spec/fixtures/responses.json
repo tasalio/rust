@@ -5,7 +5,7 @@
     "headers": "Retry-After is delta-seconds or an HTTP-date. X-RateLimit-Categories is `<seconds>:<cat>;<cat>`; when its seconds part is missing or zero, Retry-After sets the wait. With neither, the wait is the local escalating schedule.",
     "monthly": "A monthly cap holds for the server's Retry-After, but never longer than six hours at a time: a customer who upgrades mid-month starts sending again within hours instead of weeks, and one refused request every six hours costs nothing. Absent a Retry-After, hold six hours.",
     "success": "Any 2xx is an acceptance. 202 is what ingest sends; a proxy may answer 200 or 204, and treating those as failures resends accepted data.",
-    "redirects": "Never follow a redirect: fetch re-sends the body and the X-Tasalio-Key header to wherever it points. A 3xx means the endpoint is misconfigured; stop sending and say so.",
+    "redirects": "Never follow a redirect: a client may re-send the body and the key to wherever it points. A 3xx means the endpoint is misconfigured; stop sending and say so.",
     "bodyShapes": "Two 400s come from the pre-controller listener and use {\"message\": ...}; everything else uses {\"error\": ...}. Read `error ?? message`.",
     "fields": "`endpoint` defaults to /v1/batch. `wait` is seconds, or \"escalating\" for the local schedule. `categories` is the final held set. `source` says who produces the response: server (asserted against the real server), proxy, or network. A header value `<<now+Ns as HTTP-date>>` is rendered as the HTTP-date N seconds after the test's clock."
   },

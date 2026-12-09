@@ -520,8 +520,10 @@ impl Shared {
     }
 
     fn post(&self, endpoint: usize, body: String) -> HttpResponse {
-        let mut headers =
-            vec![("Content-Type", "application/json".to_owned()), ("X-Tasalio-Key", self.cfg.key.clone())];
+        let mut headers = vec![
+            ("Content-Type", "application/json".to_owned()),
+            ("Authorization", format!("Bearer {}", self.cfg.key)),
+        ];
         let body = if body.len() > 1024 && !PLAIN.load(Ordering::Relaxed) {
             headers.push(("Content-Encoding", "gzip".to_owned()));
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -707,7 +709,7 @@ impl Shared {
         let response = self.call(HttpRequest {
             method: "GET",
             url: format!("{}/v1/config", self.cfg.host),
-            headers: vec![("X-Tasalio-Key", self.cfg.key.clone())],
+            headers: vec![("Authorization", format!("Bearer {}", self.cfg.key))],
             body: Vec::new(),
             timeout: self.cfg.timeout,
         });

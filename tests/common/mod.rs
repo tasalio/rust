@@ -20,7 +20,7 @@ pub enum Mode {
     Garbage,
 }
 
-/// What reached the stub: the request line, then the body.
+/// What reached the stub: the request line with its `authorization` header, then the body.
 pub type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
 pub struct Stub {
@@ -59,7 +59,7 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
-        let mut length = 0;
+        let (mut length, mut auth) = (0, String::new());
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
@@ -68,17 +68,19 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
             if header == "\r\n" {
                 break;
             }
-            if let Some((name, value)) = header.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse().unwrap_or(0);
+            if let Some((name, value)) = header.split_once(':') {
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.trim().parse().unwrap_or(0),
+                    "authorization" => auth = value.trim().to_owned(),
+                    _ => {}
+                }
             }
         }
         let mut body = vec![0; length];
         if reader.read_exact(&mut body).is_err() {
             return;
         }
-        seen.lock().unwrap().push((line.trim().to_owned(), text(&body)));
+        seen.lock().unwrap().push((format!("{} {auth}", line.trim()), text(&body)));
         let mut out = &stream;
         let answer = |status: u16| {
             format!(

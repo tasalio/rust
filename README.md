@@ -306,7 +306,7 @@ what the code leaves out; code wins over the environment.
 
 | Option | Default | |
 |---|---|---|
-| `key` | `TASALIO_KEY` | `tsl_sk_` secret key |
+| `key` | `TASALIO_KEY` | `tsl_sk_` secret key, sent as `Authorization: Bearer` |
 | `host` | `https://in.tasalio.com` | Ingest address |
 | `enabled` | `true` | `false` sends nothing |
 | `debug` | `false` | Logs every drop, hold, retry and response |

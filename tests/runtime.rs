@@ -19,6 +19,8 @@ fn sends(client: &Client, stub: &Stub) {
     client.track("signed_up", ());
     assert!(client.flush(Some(Duration::from_secs(5))), "flush from the runtime's own thread");
     assert!(stub.bodies().contains("signed_up"));
+    let seen = stub.seen.lock().unwrap();
+    assert!(seen.iter().all(|(line, _)| line.ends_with("HTTP/1.1 Bearer tsl_sk_test")), "{seen:?}");
 }
 
 #[tokio::test(flavor = "current_thread")]

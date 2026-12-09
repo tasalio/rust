@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+Implements Tasalio SDK spec 1.4.0.
+
+### Behaviour
+
+- Breaking: the key is sent as `Authorization: Bearer <key>` instead of `X-Tasalio-Key`. Heartbeat pings still carry no key.
+
 ## 0.2.2
 
 Implements Tasalio SDK spec 1.3.0. A privacy fix: upgrade.

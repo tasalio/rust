@@ -46,7 +46,7 @@ async fn request(pii: bool, path: &str) -> (Value, Value) {
         .header("referer", "https://app.example.com/invoices/48213?token=abc")
         .header("authorization", "Bearer eyJhbGciOi")
         .header("x-api-key", "k_live_1")
-        .header("x-tasalio-key", "tsl_sk_1")
+        .header("x-shopify-access-token", "shpat_1")
         .header("cf-connecting-ip", "203.0.113.7")
         .header("x-request-id", "req-1");
     app.oneshot(req.body(axum::body::Body::empty()).unwrap()).await.unwrap();
@@ -92,7 +92,7 @@ async fn send_default_pii_sends_the_rest_with_secrets_filtered() {
             "referer": "https://app.example.com/invoices/*",
             "authorization": "[Filtered]",
             "x-api-key": "[Filtered]",
-            "x-tasalio-key": "[Filtered]",
+            "x-shopify-access-token": "[Filtered]",
             "cf-connecting-ip": "203.0.113.7",
             "x-request-id": "req-1",
         })

@@ -1440,20 +1440,27 @@ mod tests {
     }
 
     #[test]
-    fn check_ins_carry_the_token_not_the_key() {
-        let keyed = Arc::new(Mutex::new(Vec::new()));
-        let log = keyed.clone();
+    fn the_key_goes_as_a_bearer_token_and_check_ins_carry_none() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
         let client = Client::new(Options::new().key("tsl_sk_test").host("http://ingest.test").transport(
             move |req: HttpRequest| {
-                lock(&log).push((req.url, req.headers.iter().any(|h| h.0 == "X-Tasalio-Key")));
+                let auth = req.headers.iter().find(|h| h.0.eq_ignore_ascii_case("authorization")).map(|h| h.1.clone());
+                lock(&log).push((req.url, auth));
                 crate::HttpResponse { status: 202, ..Default::default() }
             },
         ));
         client.track("signed_up", ());
+        client.log(Level::Info, "hello", ());
         client.check_in("nightly", CheckIn::Start, Some("run-1"));
         assert!(client.flush(Some(Duration::from_secs(5))));
-        for (url, key) in lock(&keyed).iter() {
-            assert_eq!(*key, !url.contains("/v1/check-ins/"), "{url}");
+        let seen = lock(&seen);
+        for path in ["/v1/config", "/v1/batch", "/v1/logs", "/v1/check-ins/nightly/start"] {
+            assert!(seen.iter().any(|(url, _)| url.contains(path)), "{path}");
+        }
+        for (url, auth) in seen.iter() {
+            let want = (!url.contains("/v1/check-ins/")).then(|| "Bearer tsl_sk_test".to_owned());
+            assert_eq!(auth, &want, "{url}");
         }
     }
 

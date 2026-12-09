@@ -19,7 +19,7 @@ fn sends_through_the_proxy_in_the_environment() {
     client.track("signed_up", ());
     assert!(client.flush(Some(Duration::from_secs(5))));
     let lines: Vec<String> = proxy.seen.lock().unwrap().iter().map(|(line, _)| line.clone()).collect();
-    assert!(lines.contains(&"POST http://ingest.invalid/v1/batch HTTP/1.1".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"POST http://ingest.invalid/v1/batch HTTP/1.1 Bearer tsl_sk_test".to_owned()), "{lines:?}");
 
     let client = Client::new(Options::new().key("tsl_sk_test").host("https://ingest.invalid").logger(|_, _| {}));
     client.track("signed_up", ());
