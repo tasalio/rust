@@ -323,8 +323,9 @@ garbage, and checks every status code and the latency against a run without the 
 ## Support and stability
 
 - **Rust:** 1.89 or later, the same floor as the current actix-web. The minimum moves only to a
-  release at least six months old, and only in a minor release, listed in the changelog. CI checks
-  every feature on 1.89.
+  release at least six months old, and only in a minor release, listed in the
+  [changelog](https://github.com/tasalio/rust/blob/main/CHANGELOG.md). CI checks every feature on
+  1.89.
 - **Frameworks:** axum 0.8, actix-web 4, tracing-subscriber 0.3, reqwest 0.13, hyper 1, anyhow 1 and
   eyre 0.6. A new major of one of them is supported within a minor release of this crate.
 - **Platforms:** Linux, macOS and Windows, tested in CI.
