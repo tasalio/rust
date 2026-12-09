@@ -37,6 +37,16 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  package:
+    name: the packaged crate runs its own tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo package --locked
+      - run: cd target/package/tasalio-*/ && cargo test --all-features
+
   features:
     name: each feature alone
     runs-on: ubuntu-latest
