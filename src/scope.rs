@@ -115,10 +115,14 @@ impl Drop for Restore {
     }
 }
 
+/// Makes `ctx` the current context; returns the one it replaced.
+pub(crate) fn replace(ctx: Vec<Entry>) -> Option<Vec<Entry>> {
+    CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx)).ok()
+}
+
 /// Runs `f` with `ctx` active; the previous context comes back even when `f` panics.
 pub(crate) fn run<R>(ctx: Vec<Entry>, f: impl FnOnce() -> R) -> R {
-    let previous = CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx)).ok();
-    let _restore = Restore(previous);
+    let _restore = Restore(replace(ctx));
     f()
 }
 
@@ -141,11 +145,11 @@ impl<F: Future> Future for ScopeFuture<F> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         let this = self.get_mut();
         let ctx = std::mem::take(&mut this.ctx);
-        let mut restore = Restore(CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx)).ok());
+        let mut restore = Restore(replace(ctx));
         let poll = this.future.as_mut().poll(cx);
         // Changes made during the poll (a span started, identity adopted) stay with this future.
         if let Some(previous) = restore.0.take() {
-            this.ctx = CTX.try_with(|c| std::mem::replace(&mut *c.borrow_mut(), previous)).unwrap_or_default();
+            this.ctx = replace(previous).unwrap_or_default();
         }
         poll
     }

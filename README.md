@@ -189,6 +189,7 @@ tracing_subscriber::registry()
     .init();
 ```
 
+Spans from `start_span` and `outgoing` inside an entered `tracing` span are its children.
 Spans in an unsampled trace cost only their ids. Events from the SDK's own threads (hyper and
 reqwest log there) are never sent back.
 

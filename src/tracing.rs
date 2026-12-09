@@ -9,6 +9,7 @@
 //! ```
 
 use crate::client::{Captured, Stack};
+use crate::scope::{self, Entry};
 use crate::trace::{INTERNAL, SpanData};
 use crate::{CallOptions, Client, Level, error, util};
 use crate::{Map, Value, json};
@@ -16,6 +17,11 @@ use ::tracing::field::{Field, Visit};
 use ::tracing::{Event, Subscriber, span};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
+
+thread_local! {
+    /// The contexts an entered span replaced on this thread, restored when it exits.
+    static ENTERED: std::cell::RefCell<Vec<Vec<Entry>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The layer for `client`. Events and spans below `INFO` are not sent.
 pub fn layer(client: &Client) -> TasalioLayer {
@@ -125,6 +131,22 @@ where
         };
         data.sampled &= live;
         span.extensions_mut().insert(data);
+    }
+
+    fn on_enter(&self, id: &span::Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        let Some(entered) = span.extensions().get::<SpanData>().map(|d| self.client.span_ctx(d)) else { return };
+        let previous = scope::replace(entered).unwrap_or_default();
+        let _ = ENTERED.try_with(|e| e.borrow_mut().push(previous));
+    }
+
+    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else { return };
+        if span.extensions().get::<SpanData>().is_some()
+            && let Some(previous) = ENTERED.try_with(|e| e.borrow_mut().pop()).ok().flatten()
+        {
+            scope::replace(previous);
+        }
     }
 
     fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {

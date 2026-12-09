@@ -7,7 +7,7 @@ use tower::ServiceExt;
 use tracing_subscriber::prelude::*;
 
 type Asked = Arc<Mutex<Vec<(String, Value)>>>;
-type Sent = Arc<Mutex<Vec<String>>>;
+type Sent = Arc<Mutex<Vec<Value>>>;
 
 /// Ingest routes and the `skipped` span at 0, everything else at 1.
 fn client() -> (Client, Asked, Sent) {
@@ -23,10 +23,14 @@ fn client() -> (Client, Asked, Sent) {
             if route.starts_with("/v1/") || ctx.name == "skipped" { 0.0 } else { 1.0 }
         })
         .before_send_span(move |span| {
-            s.lock().unwrap().push(span["name"].as_str().unwrap().to_owned());
+            s.lock().unwrap().push(span.clone());
             Some(span)
         });
     (Client::new(options), asked, sent)
+}
+
+fn names(sent: &Sent) -> Vec<String> {
+    sent.lock().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_owned()).collect()
 }
 
 #[tokio::test]
@@ -58,7 +62,7 @@ async fn requests_are_sampled_by_route() {
             ("POST /api/graphql".to_owned(), attributes("/api/graphql"))
         ]
     );
-    assert_eq!(*sent.lock().unwrap(), ["query", "POST /api/graphql", "query", "POST /v1/batch"]);
+    assert_eq!(names(&sent), ["query", "POST /api/graphql", "query", "POST /v1/batch"]);
 }
 
 #[test]
@@ -74,5 +78,19 @@ fn tracing_root_spans_are_sampled_by_name_and_fields() {
         *asked.lock().unwrap(),
         [("job".to_owned(), json!({ "queue": "mail" })), ("skipped".to_owned(), json!({}))]
     );
-    assert_eq!(*sent.lock().unwrap(), ["step", "job"]);
+    assert_eq!(names(&sent), ["step", "job"]);
+}
+
+#[test]
+fn start_span_inside_a_tracing_span_is_its_child() {
+    let (client, asked, sent) = client();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(tasalio::tracing::layer(&client)), || {
+        tracing::info_span!("job").in_scope(|| client.start_span("work", || ()));
+    });
+    assert_eq!(*asked.lock().unwrap(), [("job".to_owned(), json!({}))]);
+    let sent = sent.lock().unwrap();
+    let [work, job] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((&work["name"], &job["name"]), (&json!("work"), &json!("job")));
+    assert_eq!(work["traceId"], job["traceId"]);
+    assert_eq!(work["parentSpanId"], job["spanId"]);
 }
