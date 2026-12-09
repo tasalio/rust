@@ -43,11 +43,13 @@ Tasalio is error tracking, session replay, logs, traces, product and web analyti
 
 Errors, events, logs, traces and heartbeats from Rust services, sent to [Tasalio](https://tasalio.com).
 
-```toml
-[dependencies]
-tasalio = { version = "0.2", features = ["axum", "tracing"] }
-reqwest = "0.13" # unless your app already has reqwest with TLS
+```sh
+cargo add tasalio --features axum,tracing
+cargo add reqwest@0.13   # only when your app has no reqwest yet
 ```
+
+The SDK sends through your app's `reqwest` and brings no TLS of its own. It is built against the
+0.13 line, so that is the one to have; the `hyper` feature needs no reqwest at all.
 
 ```rust,no_run
 fn main() {
