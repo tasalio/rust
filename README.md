@@ -203,11 +203,11 @@ trace for one unit of work, such as a queue message.
 ## Errors and panics
 
 `capture_error` takes any `std::error::Error` and sends its `source()` chain. An `io::Error` is
-named by its kind (`NotFound`) or the error it wraps. Stacks follow Sentry's defaults: panics always
-carry theirs, anyhow and eyre errors carry the backtrace they captured (`RUST_BACKTRACE=1` or
-`RUST_LIB_BACKTRACE=1`), and `capture_error`, `capture_message` and tracing errors carry one when
-`attach_stacktrace(true)` is set. Stacks are resolved on the SDK's thread, after sampling and
-de-duplication, so a dropped error costs nothing.
+named by its kind (`NotFound`) or the error it wraps. Panics always carry their stack, anyhow and
+eyre errors carry the backtrace they captured (`RUST_BACKTRACE=1` or `RUST_LIB_BACKTRACE=1`), and
+`capture_error`, `capture_message` and tracing errors carry one when `attach_stacktrace(true)` is
+set. Stacks are resolved on the SDK's thread, after sampling and de-duplication, so a dropped error
+costs nothing.
 
 The panic hook reports a panic as `fatal` and unhandled, then waits up to `shutdown_timeout_ms`
 for it to be sent, since the process may be about to end. Panics on the SDK's own threads are not
