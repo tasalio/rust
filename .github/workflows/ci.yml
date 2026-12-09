@@ -30,7 +30,7 @@ jobs:
         run: cargo fmt --check
       - if: runner.os == 'Linux'
         run: cargo clippy --all-features --all-targets -- -D warnings
-      - name: Unit, fault, panic, runtime and fork tests, doc tests and spec fixtures
+      - name: Unit, fault, init, panic, runtime and fork tests, doc tests and spec fixtures
         run: cargo test --all-features
       - if: runner.os == 'Linux'
         run: cargo doc --all-features --no-deps
