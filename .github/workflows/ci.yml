@@ -84,7 +84,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks@0.52.0
-      - name: Public API against what was there before this push (crates.io once published)
+      - name: Public API against what was there before this push
         run: |
           git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE=HEAD~1
           cargo semver-checks --all-features --baseline-rev "$BASE"
@@ -104,17 +104,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/checkout@v5
-        id: spec
-        continue-on-error: true
         with:
           repository: tasalio/spec
           path: .spec
-          token: ${{ secrets.SPEC_TOKEN || github.token }}
-      - name: Say why the rest is skipped
-        if: steps.spec.outcome != 'success'
-        run: echo "::warning::Could not check out tasalio/spec; add a SPEC_TOKEN secret that can read it."
       - name: Vendored spec is current
-        if: steps.spec.outcome == 'success'
         run: .spec/bin/sync --check .
 
   sdk-apps-plan:
