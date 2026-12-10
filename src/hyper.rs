@@ -13,8 +13,9 @@ use crate::{HttpRequest, HttpResponse, util};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::{Client, connect::Connect};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 
 /// A transport over `client`, for [`Options::transport`](crate::Options::transport). Callable
@@ -23,6 +24,7 @@ pub fn transport<C: Connect + Clone + Send + Sync + 'static>(
     client: Client<C, Full<Bytes>>,
 ) -> impl Fn(HttpRequest) -> HttpResponse + Send + Sync + 'static {
     let runtime = Mutex::new(None);
+    let warm = Arc::new(AtomicBool::new(false));
     move |req: HttpRequest| {
         let Some(runtime) = util::per_process(&runtime, start) else { return HttpResponse::default() };
         let mut builder = hyper::Request::builder().method(req.method).uri(&req.url);
@@ -30,9 +32,16 @@ pub fn transport<C: Connect + Clone + Send + Sync + 'static>(
             builder = builder.header(*k, v);
         }
         let Ok(request) = builder.body(Full::new(Bytes::from(req.body))) else { return HttpResponse::default() };
-        let client = client.clone();
+        let (client, warm) = (client.clone(), warm.clone());
         let call = async move {
-            let resp = client.request(request).await.ok()?;
+            // An answered request leaves a kept-alive connection behind. When the next request on
+            // it ends before a response byte, it goes again once, on a new connection, inside the
+            // same deadline.
+            let reused = warm.swap(false, Ordering::Relaxed);
+            let resp = match client.request(request.clone()).await {
+                Err(e) if reused && !e.is_connect() => client.request(request).await.ok()?,
+                sent => sent.ok()?,
+            };
             let status = resp.status().as_u16();
             let headers = resp
                 .headers()
@@ -40,6 +49,7 @@ pub fn transport<C: Connect + Clone + Send + Sync + 'static>(
                 .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
                 .collect();
             let body = Limited::new(resp.into_body(), 1 << 20).collect().await.ok()?.to_bytes().to_vec();
+            warm.store(true, Ordering::Relaxed);
             Some(HttpResponse { status, headers, body })
         };
         let (tx, rx) = sync_channel(1);

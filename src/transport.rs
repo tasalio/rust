@@ -52,6 +52,7 @@ static PLAIN: AtomicBool = AtomicBool::new(false);
 pub(crate) fn reqwest_transport(make: Option<crate::options::ReqwestClient>, diag: Arc<Diag>) -> Transport {
     use std::io::Read;
     let client = Mutex::new(None);
+    let warm = AtomicBool::new(false);
     Arc::new(move |req: HttpRequest| {
         let client = util::per_process(&client, || {
             let built = match &make {
@@ -69,11 +70,26 @@ pub(crate) fn reqwest_transport(make: Option<crate::options::ReqwestClient>, dia
                 .ok()
         });
         let Some(client) = client else { return HttpResponse::default() };
-        let mut builder = if req.method == "GET" { client.get(&req.url) } else { client.post(&req.url).body(req.body) };
-        for (k, v) in &req.headers {
-            builder = builder.header(*k, v);
+        let started = Instant::now();
+        let send = |body: Vec<u8>, timeout: Duration| {
+            let mut builder = if req.method == "GET" { client.get(&req.url) } else { client.post(&req.url).body(body) };
+            for (k, v) in &req.headers {
+                builder = builder.header(*k, v);
+            }
+            builder.timeout(timeout).send()
+        };
+        // An answered request leaves a kept-alive connection behind. When the next request on it
+        // ends before a response byte, it goes again once, on a new connection, in the same deadline.
+        let mut again = warm.swap(false, Ordering::Relaxed).then(|| req.body.clone());
+        let mut sent = send(req.body, req.timeout);
+        if let (Err(e), Some(body)) = (&sent, again.take())
+            && !e.is_timeout()
+            && !e.is_connect()
+            && let Some(left) = req.timeout.checked_sub(started.elapsed())
+        {
+            sent = send(body, left);
         }
-        let resp = match builder.timeout(req.timeout).send() {
+        let resp = match sent {
             Ok(resp) => resp,
             Err(e) => {
                 let mut source: Option<&dyn std::error::Error> = Some(&e);
@@ -96,6 +112,7 @@ pub(crate) fn reqwest_transport(make: Option<crate::options::ReqwestClient>, dia
         if resp.take(1 << 20).read_to_end(&mut body).is_err() {
             return HttpResponse::default();
         }
+        warm.store(true, Ordering::Relaxed);
         HttpResponse { status, headers, body }
     })
 }

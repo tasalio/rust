@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,16 @@ pub enum Mode {
     Reset,
     /// Answers bytes that are not HTTP.
     Garbage,
+    /// Answers one byte at a time, this many milliseconds apart.
+    Drip(u64),
+    /// Sends the status line and headers of a 202, then a body that never ends.
+    Stall,
+    /// Leaves a new connection alone for this many milliseconds before reading it.
+    SlowAccept(u64),
+    /// Answers, then closes the connection once it has been idle this many milliseconds.
+    CloseIdle(u64),
+    /// Answers the first request on a connection; reads any later one and ends without a byte.
+    CloseReused,
 }
 
 /// What reached the stub: the request line with its `authorization` header, then the body.
@@ -28,25 +39,27 @@ pub type Seen = Arc<Mutex<Vec<(String, String)>>>;
 pub struct Stub {
     pub url: String,
     pub seen: Seen,
+    pub connections: Arc<AtomicUsize>,
 }
 
 impl Stub {
     pub fn start(mode: Mode) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let seen = Seen::default();
+        let (seen, connections) = (Seen::default(), Arc::new(AtomicUsize::new(0)));
         if let Mode::Down = mode {
             drop(listener);
-            return Stub { url, seen };
+            return Stub { url, seen, connections };
         }
-        let log = seen.clone();
+        let (log, opened) = (seen.clone(), connections.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                opened.fetch_add(1, Ordering::Relaxed);
                 let log = log.clone();
                 std::thread::spawn(move || serve(stream, mode, log));
             }
         });
-        Stub { url, seen }
+        Stub { url, seen, connections }
     }
 
     pub fn bodies(&self) -> String {
@@ -56,7 +69,14 @@ impl Stub {
 
 fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
+    if let Mode::SlowAccept(ms) = mode {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    let mut answered = 0;
     loop {
+        if let Mode::CloseIdle(ms) = mode {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
+        }
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
@@ -90,7 +110,20 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
             )
         };
         let written = match mode {
-            Mode::Accept => out.write_all(answer(if line.starts_with("GET") { 404 } else { 202 }).as_bytes()),
+            Mode::CloseReused if answered > 0 => return,
+            Mode::Accept | Mode::SlowAccept(_) | Mode::CloseIdle(_) | Mode::CloseReused => {
+                out.write_all(answer(if line.starts_with("GET") { 404 } else { 202 }).as_bytes())
+            }
+            Mode::Drip(ms) => answer(202).bytes().try_for_each(|byte| {
+                std::thread::sleep(Duration::from_millis(ms));
+                out.write_all(&[byte])
+            }),
+            Mode::Stall => {
+                let _ =
+                    out.write_all(b"HTTP/1.1 202 X\r\ncontent-length: 1000\r\ncontent-type: application/json\r\n\r\n{");
+                std::thread::sleep(Duration::from_secs(10));
+                return;
+            }
             Mode::Status(status) => out.write_all(answer(status).as_bytes()),
             Mode::Slow => {
                 std::thread::sleep(Duration::from_secs(10));
@@ -109,6 +142,7 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
         if written.is_err() {
             return;
         }
+        answered += 1;
     }
 }
 

@@ -4,8 +4,9 @@
 mod common;
 
 use common::{Mode, Stub};
-use std::time::Duration;
-use tasalio::{Client, Options};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tasalio::{Client, Options, Value};
 
 fn hyper_client() -> hyper_util::client::legacy::Client<
     hyper_util::client::legacy::connect::HttpConnector,
@@ -86,4 +87,68 @@ fn reqwest_without_tls_says_so_and_stops() {
     let said = said.lock().unwrap().join("\n");
     assert!(said.contains("error: reqwest was built without TLS"), "{said}");
     assert!(!said.contains("gave up"), "{said}");
+}
+
+/// Every `fault` row of responses.json, played to both built-in transports: no answer within the
+/// request's one deadline is a failure, and a kept-alive connection that ends before a response
+/// byte costs one resend on a new connection, at once.
+#[test]
+fn the_socket_faults_of_the_responses_fixture() {
+    const DEADLINE: Duration = Duration::from_millis(400);
+    let fixture: Value = include_str!("../spec/fixtures/responses.json").parse().unwrap();
+    let rows: Vec<&Value> = fixture["cases"].as_array().unwrap().iter().filter(|c| !c["fault"].is_null()).collect();
+    assert!(rows.len() >= 7, "{} fault rows", rows.len());
+    for row in rows {
+        for transport in ["reqwest", "hyper"] {
+            let fault = row["fault"].as_str().unwrap();
+            let modes = match fault {
+                "hang" => vec![Mode::Slow],
+                "drip" => vec![Mode::Drip(100)],
+                "headers-then-stall" => vec![Mode::Stall],
+                "reset" => vec![Mode::Reset],
+                "garbage" => vec![Mode::Garbage],
+                "slow-accept" => vec![Mode::SlowAccept(5_000)],
+                "close-idle-sockets" => vec![Mode::CloseIdle(50), Mode::CloseReused],
+                other => panic!("no stub mode for the fault {other}"),
+            };
+            for mode in modes {
+                let stub = Stub::start(mode);
+                let options = Options::new()
+                    .key("tsl_sk_test")
+                    .host(&stub.url)
+                    .request_timeout_ms(DEADLINE.as_millis() as u64)
+                    .logger(|_, _| {});
+                let client = Client::new(match transport {
+                    "hyper" => options.transport(tasalio::hyper::transport(hyper_client())),
+                    _ => options,
+                });
+                let what = format!("{fault} over {transport} ({mode:?})");
+                let flush = || {
+                    client.track("signed_up", ());
+                    let started = Instant::now();
+                    let accepted = client.flush(Some(Duration::from_secs(5)));
+                    (accepted, started.elapsed())
+                };
+                if row["wait"] == 0 {
+                    assert!(flush().0, "{what}: the first request");
+                    std::thread::sleep(Duration::from_millis(150));
+                    let (accepted, took) = flush();
+                    assert!(accepted, "{what}: the request after the connection was closed");
+                    assert!(took < DEADLINE, "{what}: resent at once, not after {took:?}");
+                    let batches =
+                        stub.seen.lock().unwrap().iter().filter(|(line, _)| line.contains("/v1/batch")).count();
+                    // The config fetch is the first request on the first connection, so with
+                    // `CloseReused` each batch is refused once and sent again.
+                    let want = if matches!(mode, Mode::CloseReused) { 4 } else { 2 };
+                    assert_eq!(batches, want, "{what}: one resend on a new connection");
+                    assert!(stub.connections.load(Ordering::Relaxed) >= 2, "{what}: a new connection");
+                } else {
+                    let (accepted, took) = flush();
+                    assert!(!accepted, "{what}: counted as accepted");
+                    assert!(took < DEADLINE * 3, "{what}: one deadline for the whole request, took {took:?}");
+                }
+                client.close(Some(Duration::from_millis(100)));
+            }
+        }
+    }
 }
