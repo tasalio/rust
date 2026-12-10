@@ -207,3 +207,29 @@ fn a_span_keeps_its_own_identity_and_filters_the_rest() {
     assert_eq!(values(&step, "user.id"), vec![json!({ "stringValue": "own" })]);
     assert_eq!(attribute(&step, "api_key"), Some(json!({ "stringValue": "[Filtered]" })));
 }
+
+#[test]
+fn span_urls_lose_token_segments_and_queries() {
+    let (client, sent) = client();
+    let url = "https://x.test/reset/abcdef0123456789abcdef?token=secret123&card=4111111111111111";
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(tasalio::tracing::layer(&client)), || {
+        tracing::info_span!("fetch", url.full = url, http.url = url, http.target = "/reset/abcdef0123456789abcdef?a=1")
+            .in_scope(|| ());
+    });
+    client.start_span_with(
+        "GET",
+        json!({ "url.full": url, "url.path": "/reset/abcdef0123456789abcdef", "url.query": "token=secret123&card=4111111111111111" }),
+        || (),
+    );
+    let (fetch, get) = (sent.sent_span(&client, "fetch"), sent.sent_span(&client, "GET"));
+    for (span, key, want) in [
+        (&fetch, "url.full", "https://x.test/reset/*"),
+        (&fetch, "http.url", "https://x.test/reset/*"),
+        (&fetch, "http.target", "/reset/*"),
+        (&get, "url.full", "https://x.test/reset/*"),
+        (&get, "url.path", "/reset/*"),
+        (&get, "url.query", "token=[Filtered]&card=[Filtered]"),
+    ] {
+        assert_eq!(attribute(span, key), Some(json!({ "stringValue": want })), "{key}");
+    }
+}

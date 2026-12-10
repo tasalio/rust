@@ -255,6 +255,7 @@ impl Redactor {
                 *value = Value::String(value.to_string());
             }
             if let Value::String(text) = value {
+                reduce(key, text);
                 self.cut(text, if LONG_KEYS.contains(&key.as_str()) { limits().long_value } else { limits().value });
             }
         }
@@ -283,9 +284,19 @@ impl Redactor {
             if self.key(&key) {
                 *value = crate::json!({ "stringValue": MASK });
             } else if let Some(Value::String(text)) = value.as_object_mut().and_then(|v| v.get_mut("stringValue")) {
+                reduce(&key, text);
                 self.cut(text, if LONG_KEYS.contains(&key.as_str()) { limits().long_value } else { limits().value });
             }
         }
+    }
+}
+
+/// URL attributes reduced as SPEC section 19.5 says, whoever made the span.
+fn reduce(key: &str, text: &mut String) {
+    match key {
+        "url.full" | "http.url" => *text = crate::trace::reduce_url(text),
+        "url.path" | "http.target" => *text = crate::trace::reduce_path(text),
+        _ => {}
     }
 }
 

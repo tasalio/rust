@@ -718,6 +718,64 @@
       }
     },
     {
+      "name": "span URL attributes lose token segments and queries",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/"
+            }
+          ],
+          "steps": [
+            {
+              "do": "startSpan",
+              "args": [
+                "GET",
+                {
+                  "attributes": {
+                    "url.full": "https://x.test/reset/abcdef0123456789abcdef?token=secret123&card=4111111111111111",
+                    "http.url": "https://x.test/reset/abcdef0123456789abcdef?token=secret123&card=4111111111111111",
+                    "url.path": "/reset/abcdef0123456789abcdef",
+                    "http.target": "/reset/abcdef0123456789abcdef?token=secret123",
+                    "url.query": "token=secret123&card=4111111111111111"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "GET",
+              "attributes": {
+                "url.full": "https://x.test/reset/*",
+                "http.url": "https://x.test/reset/*",
+                "url.path": "/reset/*",
+                "http.target": "/reset/*",
+                "url.query": "token=[Filtered]&card=[Filtered]"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "abcdef0123456789abcdef",
+          "secret123",
+          "4111111111111111"
+        ]
+      }
+    },
+    {
       "name": "log bodies and attributes are filtered",
       "capability": "otlp",
       "steps": [
