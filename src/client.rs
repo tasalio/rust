@@ -1122,6 +1122,7 @@ impl Client {
             name,
             kind,
             start: util::now_nanos(),
+            began: Instant::now(),
             attributes,
             sampled: trace.sampled,
             error: false,
@@ -1150,7 +1151,24 @@ impl Client {
             shared.record("queue_overflow", "span", 1);
             return;
         }
-        let mut record = span.to_otlp(util::now_nanos());
+        if self.opts().before_send_span.is_none() {
+            let mut span = span;
+            self.inner.redactor.finish_span(&mut span.name, &mut span.attributes);
+            let ids = self.read(|s| [s.user_id.clone(), s.session_id.clone(), s.device_id.clone()]);
+            let room = crate::redact::limits().attributes.saturating_sub(span.attributes.len());
+            let more: Vec<(&str, String)> = util::IDENTITY_ATTRIBUTES
+                .into_iter()
+                .zip(ids)
+                .filter_map(|(key, id)| Some((key, id?)))
+                .filter(|(key, _)| !span.attributes.contains_key(*key))
+                .take(room)
+                .collect();
+            if !shared.push(Kind::Span, span.otlp_text(&more)) {
+                self.inner.diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+            }
+            return;
+        }
+        let mut record = span.to_otlp();
         if let Some(attributes) = record["attributes"].as_array_mut() {
             let own: Vec<Value> = attributes.iter().map(|a| a["key"].clone()).collect();
             attributes.extend(self.identity_attributes().into_iter().filter(|a| !own.contains(&a["key"])));

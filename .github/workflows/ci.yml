@@ -90,12 +90,27 @@ jobs:
           cargo semver-checks --all-features --baseline-rev "$base"
 
   bench:
+    name: budgets, and timings against the base branch
     runs-on: ubuntu-latest
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo bench --bench overhead --all-features
+      - name: The base branch's numbers, when it has this benchmark
+        run: |
+          git worktree add ../base "$BASE" || exit 0
+          cd ../base && cargo bench --bench overhead --all-features -- --json "$RUNNER_TEMP/base.json" || true
+      - name: Counters past a budget or the base plus 10% fail, timings at twice the base
+        run: |
+          if [ -s "$RUNNER_TEMP/base.json" ]; then
+            cargo bench --bench overhead --all-features -- --base "$RUNNER_TEMP/base.json"
+          else
+            cargo bench --bench overhead --all-features
+          fi
 
   spec:
     runs-on: ubuntu-latest

@@ -236,6 +236,30 @@ impl Redactor {
         }
     }
 
+    /// A span no hook will see, before it is written: what [`finish_otlp`](Self::finish_otlp)
+    /// does to the record built from it.
+    pub(crate) fn finish_span(&self, name: &mut String, attributes: &mut Map<String, Value>) {
+        self.cut(name, limits().name);
+        while attributes.len() > limits().attributes {
+            attributes.pop_last();
+        }
+        for (key, value) in attributes.iter_mut() {
+            if IDENTITY_ATTRIBUTES.contains(&key.as_str()) {
+                continue;
+            }
+            if self.key(key) {
+                *value = Value::String(MASK.into());
+                continue;
+            }
+            if matches!(value, Value::Array(_) | Value::Object(_)) {
+                *value = Value::String(value.to_string());
+            }
+            if let Value::String(text) = value {
+                self.cut(text, if LONG_KEYS.contains(&key.as_str()) { limits().long_value } else { limits().value });
+            }
+        }
+    }
+
     /// An OTLP record after its hook: the name or body and every attribute value, except the
     /// record's own `user.id`, `session.id` and `device.id`, which link it to a person.
     pub(crate) fn finish_otlp(&self, record: &mut Value) {

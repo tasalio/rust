@@ -1,7 +1,10 @@
 //! The small tracer: W3C headers in and out, spans and log records as OTLP/JSON.
 
+use crate::json::Quoted;
 use crate::util;
 use crate::{Map, Value, json};
+use std::fmt::Write;
+use std::time::Instant;
 
 pub(crate) const SERVER: u8 = 2;
 pub(crate) const CLIENT: u8 = 3;
@@ -107,6 +110,17 @@ pub(crate) fn attributes(map: &Map<String, Value>) -> Value {
     Value::Array(map.iter().map(|(k, v)| attribute(k, v)).collect())
 }
 
+/// One attribute as the JSON text [`attribute`] builds.
+fn write_attribute(out: &mut String, key: &str, value: &Value) {
+    let _ = write!(out, "{{\"key\":{},\"value\":", Quoted(key));
+    let _ = match value {
+        Value::String(s) => write!(out, "{{\"stringValue\":{}}}}}", Quoted(s)),
+        Value::Bool(b) => write!(out, "{{\"boolValue\":{b}}}}}"),
+        Value::Int(n) => write!(out, "{{\"intValue\":\"{n}\"}}}}"),
+        other => write!(out, "{}}}", attribute(key, other)["value"]),
+    };
+}
+
 pub(crate) struct SpanData {
     pub trace_id: String,
     pub span_id: String,
@@ -114,6 +128,8 @@ pub(crate) struct SpanData {
     pub name: String,
     pub kind: u8,
     pub start: u128,
+    /// The same moment on the monotonic clock: a duration never follows the wall clock's steps.
+    pub began: Instant,
     pub attributes: Map<String, Value>,
     pub sampled: bool,
     pub error: bool,
@@ -131,6 +147,7 @@ impl SpanData {
             name: String::new(),
             kind: INTERNAL,
             start: util::now_nanos(),
+            began: Instant::now(),
             attributes: Map::new(),
             sampled: self.sampled,
             error: false,
@@ -139,14 +156,60 @@ impl SpanData {
         }
     }
 
-    pub(crate) fn to_otlp(&self, end: u128) -> Value {
+    fn end(&self) -> u128 {
+        self.start + self.began.elapsed().as_nanos()
+    }
+
+    /// The JSON text of [`to_otlp`](Self::to_otlp) with `more` string attributes after the span's
+    /// own, written without the tree: a request's span costs a few allocations, not one a field.
+    pub(crate) fn otlp_text(&self, more: &[(&str, String)]) -> String {
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"attributes\":[");
+        for (key, value) in &self.attributes {
+            write_attribute(&mut out, key, value);
+            out.push(',');
+        }
+        for (key, value) in more {
+            let _ = write!(out, "{{\"key\":{},\"value\":{{\"stringValue\":{}}}}},", Quoted(key), Quoted(value));
+        }
+        if out.ends_with(',') {
+            out.pop();
+        }
+        let _ = write!(
+            out,
+            "],\"endTimeUnixNano\":\"{}\",\"kind\":{},\"name\":{},",
+            self.end(),
+            self.kind,
+            Quoted(&self.name)
+        );
+        if let Some(parent) = &self.parent {
+            let _ = write!(out, "\"parentSpanId\":{},", Quoted(parent));
+        }
+        let code = if self.error {
+            2
+        } else if self.ok {
+            1
+        } else {
+            0
+        };
+        let _ = write!(
+            out,
+            "\"spanId\":{},\"startTimeUnixNano\":\"{}\",\"status\":{{\"code\":{code}}},\"traceId\":{}}}",
+            Quoted(&self.span_id),
+            self.start,
+            Quoted(&self.trace_id)
+        );
+        out
+    }
+
+    pub(crate) fn to_otlp(&self) -> Value {
         let mut span = json!({
             "traceId": self.trace_id,
             "spanId": self.span_id,
             "name": self.name,
             "kind": self.kind,
             "startTimeUnixNano": self.start.to_string(),
-            "endTimeUnixNano": end.max(self.start).to_string(),
+            "endTimeUnixNano": self.end().to_string(),
             "attributes": attributes(&self.attributes),
             "status": { "code": if self.error { 2 } else if self.ok { 1 } else { 0 } },
         });
@@ -160,6 +223,37 @@ impl SpanData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_span_written_as_text_is_the_span_built_as_a_tree() {
+        let mut span = SpanData {
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".into(),
+            span_id: "00f067aa0ba902b7".into(),
+            parent: Some("b7ad6b7169203331".into()),
+            name: "GET /users/{id} \"quoted\"".into(),
+            kind: SERVER,
+            start: 1_700_000_000_000_000_000,
+            began: Instant::now(),
+            attributes: Map::new(),
+            sampled: true,
+            error: true,
+            ok: false,
+            trace: None,
+        };
+        let attributes = json!({ "s": "a\"b\n", "i": -3, "t": true, "f": 1.5, "n": null, "list": [1, "two"] });
+        span.attributes = attributes.as_object().unwrap().clone();
+        let parse = |text: String| text.parse::<Value>().unwrap();
+        let (mut text, mut tree) = (parse(span.otlp_text(&[])), span.to_otlp());
+        for value in [&mut text, &mut tree] {
+            value["endTimeUnixNano"] = Value::Null;
+        }
+        assert_eq!(text, tree);
+        span.parent = None;
+        let more = [("user.id", "u1".to_owned())];
+        let with = parse(span.otlp_text(&more));
+        assert_eq!(with["attributes"].as_array().unwrap().last(), Some(&attribute("user.id", &json!("u1"))));
+        assert!(with.get("parentSpanId").is_none());
+    }
 
     #[test]
     fn headers() {

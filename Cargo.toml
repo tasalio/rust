@@ -99,4 +99,4 @@ required-features = ["reqwest"]
 [[bench]]
 name = "overhead"
 harness = false
-required-features = ["axum", "tracing"]
+required-features = ["axum", "tracing", "reqwest"]
