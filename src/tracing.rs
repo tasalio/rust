@@ -129,7 +129,7 @@ fn level(level: &::tracing::Level) -> Level {
 
 impl TasalioLayer {
     fn scrubbed(&self, attributes: Map<String, Value>) -> Map<String, Value> {
-        util::properties(Value::Object(attributes), &self.client.inner.config.opts.redacted_keys)
+        util::span_attributes(Value::Object(attributes), &self.client.inner.config.opts.redacted_keys)
     }
 
     fn apply(&self, fields: Fields, data: &mut SpanData) {
@@ -225,7 +225,13 @@ where
         let client = &self.client;
         let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
         if self.logs {
-            client.log_record(level, &message, self.scrubbed(fields.attributes), trace_id, span_id);
+            client.log_record(
+                level,
+                &message,
+                util::properties(Value::Object(fields.attributes), &client.inner.config.opts.redacted_keys),
+                trace_id,
+                span_id,
+            );
         }
         if self.breadcrumbs {
             client.add_breadcrumb(json!({ "category": meta.target(), "message": message, "level": level.as_str() }));

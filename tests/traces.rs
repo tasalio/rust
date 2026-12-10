@@ -154,3 +154,34 @@ async fn a_job_continues_the_trace_it_was_handed() {
     }
     assert_ne!(sent.span("fresh")["traceId"], request["traceId"]);
 }
+
+#[test]
+fn a_span_keeps_its_own_identity_and_filters_the_rest() {
+    let (client, sent) = client();
+    let subscriber = tracing_subscriber::registry().with(tasalio::tracing::layer(&client));
+    tracing::subscriber::with_default(subscriber, || {
+        let span =
+            tracing::info_span!("job", user.id = "u1", session.id = "s1", device.id = "d1", session.token = "t1");
+        span.in_scope(|| ());
+    });
+    client.with_scope(|| {
+        client.set_user(Some("scoped"));
+        client.start_span_with("step", json!({ "session.id": "s2", "user.id": "own", "api_key": "k" }), || ())
+    });
+    let (job, step) = (sent.span("job"), sent.span("step"));
+    let values = |span: &Value, key: &str| -> Vec<Value> {
+        span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["key"] == json!(key))
+            .map(|a| a["value"].clone())
+            .collect()
+    };
+    for (key, want) in [("user.id", "u1"), ("session.id", "s1"), ("device.id", "d1"), ("session.token", "[Filtered]")] {
+        assert_eq!(values(&job, key), vec![json!({ "stringValue": want })], "{key}");
+    }
+    assert_eq!(values(&step, "session.id"), vec![json!({ "stringValue": "s2" })]);
+    assert_eq!(values(&step, "user.id"), vec![json!({ "stringValue": "own" })]);
+    assert_eq!(attribute(&step, "api_key"), Some(json!({ "stringValue": "[Filtered]" })));
+}

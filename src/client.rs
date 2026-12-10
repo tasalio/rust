@@ -885,7 +885,8 @@ impl Client {
         }
         let mut record = span.to_otlp(util::now_nanos());
         if let Some(attributes) = record["attributes"].as_array_mut() {
-            attributes.extend(self.identity_attributes());
+            let own: Vec<Value> = attributes.iter().map(|a| a["key"].clone()).collect();
+            attributes.extend(self.identity_attributes().into_iter().filter(|a| !own.contains(&a["key"])));
         }
         if let Some(record) = hook(&self.inner.diag, &self.opts().before_send_span, record) {
             self.push(&shared, Kind::Span, record);
@@ -894,7 +895,7 @@ impl Client {
 
     fn identity_attributes(&self) -> Vec<Value> {
         let ids = self.read(|s| [s.user_id.clone(), s.session_id.clone(), s.device_id.clone()]);
-        ["user.id", "session.id", "device.id"]
+        util::IDENTITY_ATTRIBUTES
             .into_iter()
             .zip(ids)
             .filter_map(|(k, v)| Some(trace::attribute(k, &json!(v?))))
@@ -939,7 +940,7 @@ impl Client {
 
     fn own_span(&self, name: &str, attributes: impl ToJson) -> SpanData {
         let redacted = &self.opts().redacted_keys;
-        self.begin_span(name.to_owned(), trace::INTERNAL, || util::properties(attributes.into_json(), redacted))
+        self.begin_span(name.to_owned(), trace::INTERNAL, || util::span_attributes(attributes.into_json(), redacted))
     }
 
     /// The `traceparent` of the active span, for work that goes on elsewhere, such as a queued

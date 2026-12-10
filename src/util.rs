@@ -315,6 +315,22 @@ pub(crate) fn properties(value: Value, extra: &[String]) -> Map<String, Value> {
     map
 }
 
+pub(crate) const IDENTITY_ATTRIBUTES: [&str; 3] = ["user.id", "session.id", "device.id"];
+
+/// Span attributes, scrubbed like properties, except that a span keeps its own `user.id`, `session.id`
+/// and `device.id`: they link it to a person, and `session.id` holds the listed word `session`.
+pub(crate) fn span_attributes(value: Value, extra: &[String]) -> Map<String, Value> {
+    let own: Vec<(&str, Value)> =
+        IDENTITY_ATTRIBUTES.iter().filter_map(|&k| Some((k, value.get(k)?.clone()))).collect();
+    let mut map = properties(value, extra);
+    for (key, v) in own {
+        if let Some(slot) = map.get_mut(key) {
+            *slot = bounded(&v, MAX_DEPTH, MAX_STRING_BYTES, MAX_PROPERTIES).unwrap_or(Value::Null);
+        }
+    }
+    map
+}
+
 pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
