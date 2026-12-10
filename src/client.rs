@@ -340,9 +340,12 @@ impl Client {
         secrets.push(config.key.clone());
         if config.opts.redact_env_values {
             secrets.extend(std::env::vars_os().filter_map(|(name, value)| {
-                let value = value.into_string().ok()?;
-                let secret = value.len() >= 12 && !value.bytes().all(|b| b.is_ascii_digit());
-                (secret && redactor.key(name.to_str()?)).then_some(value)
+                let (name, value) = (name.to_str()?, value.into_string().ok()?);
+                // The working directory matches `pwd`, and filtering it would blank every stack path.
+                let secret = value.len() >= 12
+                    && !value.bytes().all(|b| b.is_ascii_digit())
+                    && !matches!(name, "PWD" | "OLDPWD");
+                (secret && redactor.key(name)).then_some(value)
             }));
         }
         redactor.add_values(secrets);

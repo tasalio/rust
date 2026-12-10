@@ -1,5 +1,5 @@
 {
-    "$comment": "GENERATED. Query parameters a client SDK reads from the page URL into the event's context before the URL is cut to origin and path. Each is a column of its own.",
+    "$comment": "GENERATED. Query parameters a client SDK reads from the page URL, or a mobile SDK from a deep link, into the event's context before the URL is cut to origin and path. Each is a column of its own.",
     "params": [
         "utm_source",
         "utm_medium",

@@ -358,7 +358,8 @@ mod tests {
 
     #[test]
     fn privacy_fixture_keys() {
-        for case in cases("key") {
+        // A `framework` case reads a Rails, Laravel, Symfony or Django filter list; none runs in Rust.
+        for case in cases("key").into_iter().filter(|c| c.get("framework").is_none()) {
             let (redactor, refused) = Redactor::new(&strings(&case["redactedKeys"]));
             assert!(refused.is_empty(), "{}", case["name"]);
             assert_eq!(redactor.key(case["in"].as_str().unwrap()), case["filtered"] == true, "{}", case["name"]);

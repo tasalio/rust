@@ -54,6 +54,24 @@
       "release": "hs1"
     },
     {
+      "name": "release: KAMAL_VERSION after SOURCE_VERSION",
+      "capability": "server",
+      "env": {
+        "KAMAL_VERSION": "k1",
+        "SOURCE_VERSION": "s1"
+      },
+      "release": "s1"
+    },
+    {
+      "name": "release: KAMAL_VERSION before CI",
+      "capability": "server",
+      "env": {
+        "GITHUB_SHA": "e4f5a6b",
+        "KAMAL_VERSION": "k1"
+      },
+      "release": "k1"
+    },
+    {
       "name": "release: CI in its order",
       "capability": "server",
       "env": {

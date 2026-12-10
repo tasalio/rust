@@ -85,7 +85,7 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 | `tracing` | `tracing::layer(&client)`: events become OTLP logs and breadcrumbs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
 | `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
-| `tokio-cron-scheduler` | `scheduler::job(&client, schedule, handle, run)`: a cron job that checks in under its handle and sends its schedule |
+| `tokio-cron-scheduler` | `scheduler::job(&client, schedule, handle, run)` and `scheduler::every(&client, interval, handle, run)`: a job that checks in under its handle and sends its schedule |
 
 Besides the integrations you turn on, the crate has one dependency: `flate2`, the rust-lang
 team's gzip, for request bodies. It is pure Rust and brings `miniz_oxide` and `crc32fast`. HTTP goes
@@ -289,6 +289,8 @@ tasalio.heartbeat_monitor("nightly-sync", &nightly, sync()).await?;
 // tokio-cron-scheduler (feature `tokio-cron-scheduler`): only the jobs you name check in
 let job = tasalio::scheduler::job(&tasalio, "0 0 3 * * *", "nightly-sync", || async { sync().await })?;
 scheduler.add(job).await?;
+let job = tasalio::scheduler::every(&tasalio, Duration::from_secs(3600), "hourly-export", || async { export().await })?;
+scheduler.add(job).await?;
 
 // a worker with no runs to report: a ping a minute for as long as the loop turns
 let alive = tasalio.start_heartbeat("queue-worker", None);
@@ -356,7 +358,7 @@ Every option has a default. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `T
 | `host` | `https://in.tasalio.com` | Ingest address |
 | `enabled` | `true` | `false` sends nothing |
 | `debug` | `false` | Logs every drop, hold, retry and response |
-| `release` | detected | `TASALIO_RELEASE`, else the commit from your platform or CI (Vercel, Render, Railway, Heroku, GitHub Actions, GitLab, CircleCI and others). `tasalio::release!()` gives `name@version` |
+| `release` | detected | `TASALIO_RELEASE`, else the commit from your platform or CI (Vercel, Render, Railway, Heroku, Kamal, GitHub Actions, GitLab, CircleCI and others). `tasalio::release!()` gives `name@version` |
 | `environment` | `production` | |
 | `service` | the executable's name | `service.name` on logs and spans |
 | `errors`, `events`, `logs`, `traces` | `true` | Turn a product off |
@@ -368,7 +370,7 @@ Every option has a default. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `T
 | `max_queue_bytes` | 16 MiB | Bytes kept across every queue; spans go first, then logs, then events, errors last |
 | `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request, from name resolution to the last byte; `close()` and the flush after a panic or a signal |
 | `handle_signals` | `true` | Flush on `SIGTERM` and `SIGINT`, then end as the signal would have (Linux, macOS, FreeBSD) |
-| `heartbeats` | `true`, `false` in development | Send check-ins |
+| `heartbeats` | `true`, `false` in development | Send check-ins. `TASALIO_HEARTBEATS=all` is the default here: a scheduler's jobs carry no name, so only the ones you name check in |
 | `log_level` | `Level::Info` | The lowest level sent as a log, whatever logger it came through; `None` sends none |
 | `max_logs_per_second` | `1000` | Logs sent a second after a burst of ten times that; the rest are dropped and counted. `0` is no limit |
 | `max_errors_per_minute` | `100` | Occurrences of one error sent a minute |

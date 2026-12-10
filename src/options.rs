@@ -254,7 +254,8 @@ setters! {
     /// do what it would have done. Unix only.
     handle_signals(v: bool) = Some(v);
     /// Whether heartbeats are sent (`TASALIO_HEARTBEATS`). Default `true`, and `false` when the
-    /// environment is `development`, `dev`, `local`, `test` or `testing`.
+    /// environment is `development`, `dev`, `local`, `test` or `testing`. `TASALIO_HEARTBEATS=all`
+    /// reads as the default: only the jobs you name check in.
     heartbeats(v: bool) = Some(v);
     /// The lowest level sent as a log record, whatever logger it came through
     /// (`TASALIO_LOG_LEVEL`), default `Level::Info`. `None` sends no logs.
@@ -272,7 +273,8 @@ setters! {
     /// is always one of them.
     redact_values(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
     /// `false` stops reading the environment for secrets. Default `true`: the value of every
-    /// variable whose name matches the redaction list is treated like `redact_values`.
+    /// variable whose name matches the redaction list is treated like `redact_values`, but for
+    /// `PWD` and `OLDPWD`.
     redact_env_values(v: bool) = v;
     /// Request headers sent with an error beside the seven safe ones. A sensitive name still
     /// sends `[Filtered]`, and a client address still needs `send_default_pii`.
@@ -358,7 +360,7 @@ impl fmt::Debug for Options {
 }
 
 /// SPEC section 23, in order. `GITHUB_SHA` stands for the pull request's head commit first.
-const RELEASE_VARS: [&str; 29] = [
+const RELEASE_VARS: [&str; 30] = [
     "TASALIO_RELEASE",
     "VERCEL_GIT_COMMIT_SHA",
     "CF_PAGES_COMMIT_SHA",
@@ -367,6 +369,7 @@ const RELEASE_VARS: [&str; 29] = [
     "HEROKU_SLUG_COMMIT",
     "HEROKU_BUILD_COMMIT",
     "SOURCE_VERSION",
+    "KAMAL_VERSION",
     "FORGE_DEPLOY_COMMIT",
     "LARAVEL_CLOUD_DEPLOY_UUID",
     "VAPOR_COMMIT_HASH",
@@ -471,7 +474,9 @@ impl Config {
         let environment =
             opts.environment.clone().or_else(|| env("TASALIO_ENVIRONMENT")).unwrap_or_else(|| "production".into());
         let local = ["development", "dev", "local", "test", "testing"].contains(&environment.to_lowercase().as_str());
-        let heartbeats = flag("TASALIO_HEARTBEATS", opts.heartbeats, !local);
+        // `all` adds every scheduled job, and a job here checks in only when made with a name.
+        let all = opts.heartbeats.is_none() && env("TASALIO_HEARTBEATS").is_some_and(|v| v.eq_ignore_ascii_case("all"));
+        let heartbeats = if all { !local } else { flag("TASALIO_HEARTBEATS", opts.heartbeats, !local) };
         #[cfg(not(tasalio_signals))]
         if opts.handle_signals == Some(true) {
             warnings.push("handle_signals has no effect on this platform; call close() before the process ends".into());

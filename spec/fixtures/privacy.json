@@ -8,7 +8,7 @@
         "text": "Any string the SDK sends (SPEC section 19.3): `out` is what is sent for `in`, after `redactValues` as given and the value patterns of contracts/redact-patterns.json. The result is the same wherever the string appears: an exception message, a log body, a breadcrumb, a property value, a span name.",
         "page": "A page URL in a client SDK: `out` is what the event carries as its page URL.",
         "screen": "Mobile SDKs only. A screen name or a deep link: `out` is what `$screen_name` or `$url` carries.",
-        "key": "A key under `redactedKeys` as given: `filtered` says whether its value becomes `[Filtered]`. An entry written `/…/i` is a pattern; any other entry is words, matched as SPEC section 19.2 says."
+        "key": "A key under `redactedKeys` as given: `filtered` says whether its value becomes `[Filtered]`. An entry written `/…/i` is a pattern; any other entry is words, matched as SPEC section 19.2 says. With `framework: {name, list}` the list is that framework's own filter list instead (rails, laravel, symfony, django), read with the framework's meaning (SPEC section 19.2); an SDK without that framework's adapter skips the case."
     },
     "cases": [
         {
@@ -602,6 +602,90 @@
                 "/passw/i"
             ],
             "in": "old_passwrd",
+            "filtered": true
+        },
+        {
+            "name": "key: a Rails filter_parameters string matches as a substring",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "rails",
+                "list": [
+                    "passw"
+                ]
+            },
+            "in": "userPasswordHint",
+            "filtered": true
+        },
+        {
+            "name": "key: a Rails filter_parameters Regexp is a pattern",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "rails",
+                "list": [
+                    "/^card_/"
+                ]
+            },
+            "in": "card_holder",
+            "filtered": true
+        },
+        {
+            "name": "key: Laravel's dontFlash is an exact name",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "laravel",
+                "list": [
+                    "recovery_phrase"
+                ]
+            },
+            "in": "recovery_phrase",
+            "filtered": true
+        },
+        {
+            "name": "key: Laravel's dontFlash matches no other key",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "laravel",
+                "list": [
+                    "recovery_phrase"
+                ]
+            },
+            "in": "recovery_phrase_hint",
+            "filtered": false
+        },
+        {
+            "name": "key: Symfony's password_parameter is an exact name",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "symfony",
+                "list": [
+                    "_login_phrase"
+                ]
+            },
+            "in": "login_phrase",
+            "filtered": false
+        },
+        {
+            "name": "key: Django's sensitive_post_parameters are words of the key list",
+            "capability": "server",
+            "kind": "key",
+            "redactedKeys": [],
+            "framework": {
+                "name": "django",
+                "list": [
+                    "recovery_phrase"
+                ]
+            },
+            "in": "old_recovery_phrase",
             "filtered": true
         }
     ]

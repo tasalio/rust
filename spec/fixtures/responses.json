@@ -7,7 +7,7 @@
     "success": "Any 2xx is an acceptance. 202 is what ingest sends; a proxy may answer 200 or 204, and treating those as failures resends accepted data. A response whose Content-Type is text/html is never ingest's, whatever its status: it comes from a captive portal or a proxy, and is a network failure.",
     "redirects": "Never follow a redirect: a client may re-send the body and the key to wherever it points. In a backend a 3xx means the endpoint is misconfigured: stop sending and say so. A client runtime meets one far more often from a captive portal, so there it is a network failure.",
     "bodyShapes": "Two 400s come from the pre-controller listener and use {\"message\": ...}; everything else uses {\"error\": ...}. Read `error ?? message`.",
-    "fields": "`endpoint` defaults to /v1/batch. `wait` is seconds, \"escalating\" for the local schedule, or \"network\": keep the queue, use none of the retry budget, and try again after the next network change, return to the foreground or page load, or after five minutes, whichever comes first; an explicit flush does not lift it. `categories` is the final held set. `source` says who produces the response: server (asserted against the real server), proxy, or network. `client` replaces `action` and `wait` in client runtimes. `fault` names the mock ingest fault mode that plays the row, with `ms` as the mock takes it; `status` is then what the SDK sees, 0 for no answer. A header value `<<now+Ns as HTTP-date>>` is rendered as the HTTP-date N seconds after the test's clock."
+    "fields": "`endpoint` defaults to /v1/batch. `wait` is seconds, \"escalating\" for the local schedule, or \"network\": keep the queue, use none of the retry budget, and try again after the next network change, return to the foreground or page load, or after five minutes, whichever comes first. A wait no header set (\"escalating\", or a number on a row without Retry-After) is local backoff: an explicit flush tries again at once (SPEC section 16.2). A wait a header set, a monthly cap and \"network\" hold through a flush. `categories` is the final held set. `source` says who produces the response: server (asserted against the real server), proxy, or network. `client` replaces `action` and `wait` in client runtimes (browser, mobile) only; every backend follows `action`. `fault` names the mock ingest fault mode that plays the row, with `ms` as the mock takes it; `status` is then what the SDK sees, 0 for no answer. A header value `<<now+Ns as HTTP-date>>` is rendered as the HTTP-date N seconds after the test's clock."
   },
   "cases": [
     {
@@ -338,6 +338,16 @@
       "why": "A phone or a laptop on a portal must not stop sending for the life of the process."
     },
     {
+      "name": "redirect with an HTML body",
+      "source": "proxy",
+      "status": 302,
+      "headers": { "Location": "https://login.example/", "Content-Type": "text/html; charset=utf-8" },
+      "body": "<html><body>Moved</body></html>",
+      "action": "shutdown",
+      "client": { "action": "retry", "wait": "network" },
+      "why": "Most servers send a redirect with an HTML body. In a backend the status decides: a 3xx stops sending whatever its body."
+    },
+    {
       "name": "proxy error page with 403",
       "source": "proxy",
       "status": 403,
@@ -353,8 +363,17 @@
       "status": 408,
       "body": null,
       "action": "retry",
-      "wait": "escalating",
-      "why": "Retried like 503: a proxy gave up waiting for the body, so nothing was stored."
+      "wait": 10,
+      "why": "Retried like 503: a proxy gave up waiting for the body, so nothing was stored. Without Retry-After the escalating schedule has a floor of 10 s, ingest's own 503 wait, so a slow link is not hit again a second later. The floor is local: an explicit flush retries at once."
+    },
+    {
+      "name": "service unavailable without Retry-After",
+      "source": "proxy",
+      "status": 503,
+      "body": null,
+      "action": "retry",
+      "wait": 10,
+      "why": "The same 10 s floor as a 408, and as local: an explicit flush retries at once."
     },
     {
       "name": "Retry-After of a year on 503",
@@ -394,7 +413,7 @@
       "body": null,
       "action": "retry",
       "wait": "escalating",
-      "why": "The request ends at requestTimeoutMs. In a client runtime the next batch is half the size."
+      "why": "The request ends at requestTimeoutMs. In every SDK the next batch is half the size, down to 1."
     },
     {
       "name": "a response one byte at a time",
@@ -414,7 +433,7 @@
       "body": null,
       "action": "retry",
       "wait": "escalating",
-      "why": "A body that never finishes is a timeout, so a failure, even after a 202 status line. event_id makes the resend safe."
+      "why": "The request fails at requestTimeoutMs and is retried: a 202 status line is not an acceptance until the body has arrived. It is a timeout, so the next batch is half the size. event_id makes the resend safe."
     },
     {
       "name": "a connection reset before any response byte",
@@ -424,7 +443,7 @@
       "body": null,
       "action": "retry",
       "wait": "escalating",
-      "why": "On a new connection this is an ordinary network failure. In a client runtime the next batch is half the size."
+      "why": "On a new connection this is an ordinary network failure. In every SDK the next batch is half the size, down to 1."
     },
     {
       "name": "a kept-alive connection closed while idle",

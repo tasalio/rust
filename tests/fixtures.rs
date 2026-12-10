@@ -418,6 +418,15 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
                 let interval = arg(1)["intervalMs"].as_u64().map(Duration::from_millis);
                 *env.heartbeat.lock().unwrap() = Some(client.start_heartbeat(&text(&arg(0)), interval));
             }
+            "scheduledJob" => {
+                let fails = nested(step).iter().find(|s| s["do"] == "throw").map(|s| text(&s["args"][0]));
+                let every = arg(1)["every"].as_u64().map(Duration::from_secs);
+                let job = move || {
+                    let fails = fails.clone();
+                    async move { fails.map_or(Ok(()), Err) }
+                };
+                tasalio::scheduler::__run_once(client, &text(&arg(1)), every, &text(&arg(2)), job).await;
+            }
             "heartbeat.tick" => env.heartbeat.lock().unwrap().as_ref().unwrap().tick(),
             "heartbeat.stop" => env.heartbeat.lock().unwrap().as_ref().unwrap().stop(),
             "awaitClose" => return ret(env.closing.lock().unwrap().take().unwrap().join().unwrap()),
@@ -690,6 +699,7 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
             "logLevel" => o.log_level(level(&string())),
             "maxLogsPerSecond" => o.max_logs_per_second(value.as_u64().unwrap() as u32),
             "maxQueueSize" => o.max_queue_size(value.as_u64().unwrap() as usize),
+            "maxBatchSize" => o.max_batch_size(value.as_u64().unwrap() as usize),
             "heartbeats" => o.heartbeats(value.as_bool().unwrap()),
             "$env" => o,
             "hooks" if value == "addSecret" => {
@@ -812,8 +822,10 @@ async fn run_case(case: &Value, pumped: bool) -> Result<(), String> {
         Flow::Throw(m) => return Err(format!("a step threw {m:?}")),
         Flow::Value(_) | Flow::Done => {}
     }
-    for (_, client, wire) in &env.clients {
-        pump(&env, client, wire, || client.flush(Some(Duration::from_secs(3))));
+    if pumped {
+        for (_, client, wire) in &env.clients {
+            pump(&env, client, wire, || client.flush(Some(Duration::from_secs(3))));
+        }
     }
     check(&env, &case["expect"], pumped)
 }
@@ -1099,6 +1111,17 @@ fn check(env: &Env, expect: &Value, ordered: bool) -> Result<(), String> {
         let ran = SIDE_EFFECTS.load(Ordering::Relaxed) as u64;
         if ran != want {
             return Err(format!("{ran} side effects ran, want {want}"));
+        }
+    }
+    for (endpoint, want) in expect["bodies"].as_object().into_iter().flatten() {
+        let requests = default.requests.lock().unwrap();
+        let bodies: Vec<&Value> = requests
+            .iter()
+            .filter(|(p, _, b)| p == endpoint && (!empty(b.get("batch")) || !empty(b.get("errors"))))
+            .map(|(.., b)| b)
+            .collect();
+        if bodies.is_empty() || !bodies.iter().all(|b| matches(want, Some(b), &labels)) {
+            return Err(format!("a body to {endpoint} does not match {want}: {bodies:?}"));
         }
     }
     for (endpoint, want) in expect["itemCount"].as_object().into_iter().flatten() {

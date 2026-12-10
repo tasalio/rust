@@ -567,6 +567,42 @@
       }
     },
     {
+      "name": "the working directory is never a secret",
+      "capability": "server",
+      "options": {
+        "$env": {
+          "PWD": "/srv/app/releases/20261210",
+          "OLDPWD": "/srv/app/releases/20261209"
+        }
+      },
+      "steps": [
+        {
+          "do": "captureMessage",
+          "args": [
+            "config missing in /srv/app/releases/20261210/config and /srv/app/releases/20261209"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "config missing in /srv/app/releases/20261210/config and /srv/app/releases/20261209"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": []
+      }
+    },
+    {
       "name": "requestHeaders adds headers, and their values are still filtered",
       "capability": "server",
       "options": {

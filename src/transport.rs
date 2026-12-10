@@ -351,6 +351,10 @@ struct State {
     overhead: Overhead,
     flushes: Vec<Flush>,
     holds: HashMap<&'static str, Hold>,
+    /// When the first hold ends, so what it kept goes then rather than at the next interval.
+    retry_at: Option<Instant>,
+    /// Passes the sender has made, which a test's `advance` waits on.
+    passes: u64,
     /// Records in one request per endpoint, halved after a timeout or a reset.
     batch: [Option<usize>; 4],
     /// Added to the clock, by the tests.
@@ -370,22 +374,22 @@ impl State {
         CATEGORIES[endpoint].iter().any(|c| self.holds.get(c).is_some_and(|hold| hold.until > now))
     }
 
-    /// Holds the categories; an active longer hold is kept. `seconds` 0 is the local schedule,
-    /// and with `floor`, for a retry, the wait is never shorter than that schedule.
-    fn hold(&mut self, categories: &[&'static str], seconds: u64, floor: bool) {
+    /// Holds the categories; an active longer hold is kept. `seconds` is the server's wait. A
+    /// retry has a `floor`, in seconds, under the local schedule, and never waits less than it.
+    fn hold(&mut self, categories: &[&'static str], seconds: u64, floor: Option<u64>) {
         let now = self.now();
         for category in categories {
             let (until, strikes) = self.holds.get(category).map_or((now, 0), |hold| (hold.until, hold.strikes));
             let server = Duration::from_secs(seconds.min(MONTHLY_HOLD));
-            let local = schedule(strikes + 1);
-            let wait = if floor {
-                server.max(local)
-            } else if seconds > 0 {
-                server
-            } else {
-                local
+            let local = schedule(strikes + 1).max(Duration::from_secs(floor.unwrap_or(0)));
+            let wait = match floor {
+                Some(_) => server.max(local),
+                None if seconds > 0 => server,
+                None => local,
             };
-            let hold = Hold { until: until.max(now + wait), strikes: strikes + 1, local: floor && seconds == 0 };
+            let hold =
+                Hold { until: until.max(now + wait), strikes: strikes + 1, local: floor.is_some() && seconds == 0 };
+            self.retry_at = Some(self.retry_at.map_or(hold.until, |at| at.min(hold.until)));
             self.holds.insert(category, hold);
         }
     }
@@ -630,6 +634,11 @@ impl Shared {
         }
         st.skew = target;
         self.wake.notify_all();
+        let (pass, now) = (st.passes, st.now());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while st.retry_at.is_some_and(|at| at <= now) && st.passes == pass && Instant::now() < deadline {
+            st = self.wake.wait_timeout(st, Duration::from_millis(10)).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 
     pub(crate) fn record(&self, reason: &'static str, category: &'static str, quantity: u64) {
@@ -674,14 +683,14 @@ impl Shared {
     fn run(&self) {
         let mut tick = self.lock().now();
         loop {
-            let (closing, bound) = {
+            let (closing, bound, retry) = {
                 let mut st = self.lock();
                 loop {
                     let now = st.now();
                     let full = st.queues.iter().any(|q| q.len() >= self.cfg.flush_at);
                     let ping = (!st.pings.is_empty()).then(|| st.ping_retry.unwrap_or(now));
                     let beat = st.beats.iter().map(|b| b.due).min();
-                    let next = [ping, beat, Some(tick + self.cfg.interval)].into_iter().flatten().min();
+                    let next = [ping, beat, st.retry_at, Some(tick + self.cfg.interval)].into_iter().flatten().min();
                     let left = next.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
                     if st.flushes.iter().any(|f| !f.passed) || st.closing || full || left.is_zero() {
                         break;
@@ -690,7 +699,9 @@ impl Shared {
                 }
                 st.beat();
                 st.flushes.iter_mut().for_each(|f| f.passed = true);
-                (st.closing, st.next_seq)
+                let now = st.now();
+                let retry = st.retry_at.take_if(|at| *at <= now).is_some();
+                (st.closing, st.next_seq, retry)
             };
             self.cfg.diag.write_later();
             self.finish_later();
@@ -700,7 +711,7 @@ impl Shared {
                 (st.now(), !st.flushes.is_empty())
             };
             let mut sent_batch = false;
-            if now >= tick + self.cfg.interval || asked || closing || self.full() {
+            if now >= tick + self.cfg.interval || asked || closing || retry || self.full() {
                 tick = now;
                 for endpoint in [ERRORS, BATCH, LOGS, TRACES] {
                     sent_batch |= self.drain(endpoint, bound) && endpoint <= ERRORS;
@@ -710,6 +721,8 @@ impl Shared {
                 }
             }
             let mut st = self.lock();
+            st.passes += 1;
+            self.wake.notify_all();
             // What was queued while this pass was sending goes out before the sender exits.
             if st.closing && !closing {
                 continue;
@@ -1051,7 +1064,7 @@ impl Shared {
                     return Outcome::Split(half);
                 }
                 Decision::Hold { wait, categories, billing } => {
-                    st.hold(&categories, wait, false);
+                    st.hold(&categories, wait, None);
                     st.requeue(endpoint, chunk);
                     drop(st);
                     if billing {
@@ -1066,7 +1079,7 @@ impl Shared {
                     return Outcome::Stop;
                 }
                 Decision::NotIngest => {
-                    st.hold(CATEGORIES[endpoint], NETWORK_HOLD, false);
+                    st.hold(CATEGORIES[endpoint], NETWORK_HOLD, None);
                     st.requeue(endpoint, chunk);
                     drop(st);
                     diag.log(
@@ -1079,11 +1092,12 @@ impl Shared {
                     );
                     return Outcome::Stop;
                 }
-                Decision::Retry(wait) => {
+                Decision::Retry { wait, floor } => {
                     if endpoint >= LOGS && inline_retries < 2 && !st.stopped && !st.closing {
                         inline_retries += 1;
                         drop(st);
-                        let pause = Duration::from_millis(200 << inline_retries).max(Duration::from_secs(wait));
+                        let pause =
+                            Duration::from_millis(200 << inline_retries).max(Duration::from_secs(wait.max(floor)));
                         std::thread::sleep(pause.min(Duration::from_secs(2)));
                         continue;
                     }
@@ -1108,7 +1122,7 @@ impl Shared {
                         );
                         return Outcome::Done;
                     }
-                    st.hold(CATEGORIES[endpoint], wait, true);
+                    st.hold(CATEGORIES[endpoint], wait, Some(floor));
                     st.requeue(endpoint, chunk);
                     return Outcome::Stop;
                 }
@@ -1240,8 +1254,12 @@ enum Decision {
         categories: Vec<&'static str>,
         billing: bool,
     },
-    /// Keep and retry no sooner than this many seconds (0: the local schedule).
-    Retry(u64),
+    /// Keep and retry: `wait` is what a header set (0: none), `floor` the least the local
+    /// schedule waits, which an explicit flush lifts.
+    Retry {
+        wait: u64,
+        floor: u64,
+    },
     /// A page from a captive portal or a proxy: keep the queue, spend none of the retry budget,
     /// and try again in five minutes.
     NotIngest,
@@ -1254,6 +1272,10 @@ fn html(response: &HttpResponse) -> bool {
 
 /// What a response means (`fixtures/responses.json`; OTLP follows OTLP/HTTP, spec 15.3).
 fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
+    // A backend's 3xx is a misconfiguration whatever its body, an HTML page included.
+    if (300..400).contains(&response.status) {
+        return Decision::Shutdown("redirect".into());
+    }
     if response.status != 0 && html(response) {
         return Decision::NotIngest;
     }
@@ -1264,7 +1286,6 @@ fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
     let retry_after = retry_after(response).min(MAX_HOLD);
     match response.status {
         200..=299 => Decision::Accept(json),
-        300..=399 => Decision::Shutdown("redirect".into()),
         // Only ingest's own refusal stops sending: a proxy's 403 says nothing about the key.
         401 | 403 if !otlp && !enveloped => Decision::NotIngest,
         401 => Decision::Shutdown(code),
@@ -1284,9 +1305,10 @@ fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
             let categories = if narrowed.is_empty() { CATEGORIES[endpoint].to_vec() } else { narrowed };
             Decision::Hold { wait, categories, billing }
         }
-        503 if !otlp => Decision::Retry(retry_after.max(10)),
-        0 | 429 | 502..=504 => Decision::Retry(retry_after),
-        408 | 500..=599 if !otlp => Decision::Retry(retry_after),
+        // A proxy gave up on the upload: a retry a second later over the same link fails the same way.
+        408 | 503 if !otlp => Decision::Retry { wait: retry_after, floor: if retry_after == 0 { 10 } else { 0 } },
+        0 | 429 | 502..=504 => Decision::Retry { wait: retry_after, floor: 0 },
+        500..=599 if !otlp => Decision::Retry { wait: retry_after, floor: 0 },
         _ => Decision::Refuse(code),
     }
 }
@@ -1358,9 +1380,9 @@ mod tests {
     #[test]
     fn a_shorter_hold_keeps_the_longer_one() {
         let mut state = State::default();
-        state.hold(&["event"], 600, false);
+        state.hold(&["event"], 600, None);
         let until = state.holds["event"].until;
-        state.hold(&["event"], 1, false);
+        state.hold(&["event"], 1, None);
         assert_eq!(state.holds["event"].until, until);
         assert!(state.held(BATCH));
     }
@@ -1419,7 +1441,9 @@ mod tests {
                 ("drop" | "degrade", Decision::Accept(_) | Decision::Refuse(_)) => true,
                 ("split", Decision::Split) | ("shutdown", Decision::Shutdown(_)) => true,
                 ("retry", Decision::NotIngest) => case["wait"] == "network",
-                ("retry", Decision::Retry(w)) => wait(*w),
+                ("retry", Decision::Retry { wait: w, floor }) => {
+                    wait(*w.max(floor)) && (*w > 0) == case["headers"]["Retry-After"].is_string()
+                }
                 ("hold", Decision::Hold { wait: w, categories, billing }) => {
                     wait(*w)
                         && crate::json!(categories) == case["categories"]

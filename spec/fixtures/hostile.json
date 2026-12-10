@@ -4,7 +4,7 @@
   "$notes": {
     "capability": "As in scenarios.json: common, server, browser. A step may carry its own `capability`, and `js` means the JavaScript SDKs. A step naming a method the SDK does not have is skipped; a case with no runnable step is skipped.",
     "hostile": "`hostile(kind)` anywhere in args or options is replaced by the SDK's own rendering of that kind (see `kinds`). Where a language has no such value, use the nearest one it has. `error(message)` is a new Error; `rejected(handled)` is a promise that rejects and whose rejection the test has already handled. `repeat(s,n)` inside a string is s repeated n times.",
-    "steps": "Every step must return without throwing, whatever it returns. `withScope` and `enterScope` with nested `steps` run them in the callback; with `args` the argument stands in for the callback. `scope` runs its steps on the scope object the client hands out. `withinMs` bounds how long the call may block. `request` and `requestThatThrows` go through each framework adapter the SDK ships. `query` runs a statement through each database integration the SDK ships, inside a request.",
+    "steps": "Every step must return without throwing, whatever it returns. `withScope` and `enterScope` with nested `steps` run them in the callback; with `args` the argument stands in for the callback. `scope` runs its steps on the scope object the client hands out. `withinMs` bounds how long the call may block. `request` and `requestThatThrows` go through each framework adapter the SDK ships. `query` runs a statement through each database integration the SDK ships, inside a request; an SDK with no database integration skips the case.",
     "options": "Merged over the test's default options. `$runtime` names a condition the test arranges before constructing the client: frozenGlobals (every global the SDK patches is frozen or non-writable), unreachableHost (every send hangs until its deadline), unresolvableHost (name resolution for the ingest host never answers), longUrl (the page's URL is 600 bytes long). hooks/logger/onError/transport set to `throws` or `allThrow` are callbacks that throw every time they are called; hooks set to `reentrant` behave as scenarios.json describes.",
     "host": "Host functions to exercise after the steps, through whatever the SDK wrapped them with, comparing against the unwrapped behaviour: same return, same error, same synchronous-or-asynchronous failure, the original called exactly once. `fetch(invalid)` and `xhr(invalid)` call them with arguments the platform itself rejects or coerces. `errorHandler(levels)` installs a host error handler for one level before the SDK and asserts it is never called for another.",
     "expect": "As in scenarios.json, plus `logged: {level, count}`: exactly that many lines at that level reached the configured logger. `sideEffects`: how many times any side_effect hook ran. `strictJson`: every request body parses as strict JSON (RFC 8259: no NaN, no Infinity, no lone surrogates). `maxStringBytes: n`: no string in any /v1/batch item is longer than n UTF-8 bytes."
@@ -23,7 +23,8 @@
     "list_of_null": "A list whose only element is null, where a list of patterns or strings is expected.",
     "side_effect": "An instance of a class named SideEffect whose every hook counts a call: getters, toString, toJSON, inspect (JS); __get, __toString, jsonSerialize, __debugInfo (PHP); __repr__, __str__, __getattr__, properties (Python); to_s, inspect, to_json, as_json, method_missing (Ruby); String, Error, MarshalJSON (Go); Display, Debug, Serialize (Rust).",
     "huge_stack": "An error whose stack, or traceback text, is a single 10 MB line.",
-    "huge_sql": "A 1 MB SQL statement."
+    "huge_sql": "A 1 MB SQL statement.",
+    "framework_proxy": "A framework's context-local proxy read outside its context, where touching any attribute raises: Flask's `request` (Python). A language whose frameworks have none skips the case."
   },
   "cases": [
     {
@@ -2225,6 +2226,37 @@
           "withinMs": 600
         }
       ]
+    },
+    {
+      "name": "a framework proxy is sent as its type name",
+      "capability": "server",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x",
+            {
+              "p": "hostile(framework_proxy)"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "x",
+              "payload": {
+                "p": "any"
+              }
+            }
+          }
+        ]
+      }
     }
   ]
 }

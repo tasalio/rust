@@ -6,7 +6,9 @@
     "items": "A check-in by handle is POST /v1/check-ins, matched as `checkIn: <its JSON body>` (`handle`, `status`, `runId`, `durationMs`, `exitCode`, `output`, `monitor`). A token ping to /v1/check-ins/<token> is matched as `ping: {token, signal, rid, body, authorization}`: `signal` is empty for a finish, else `start`, `fail` or the exit code, and `authorization` is the Authorization header, null when absent.",
     "options": "Scenarios run with the secret key and `environment: production` unless `options` say otherwise.",
     "timing": "`advance` moves the runner's fake clock, as in replay.json; retry waits run on it too. `startHeartbeat` returns a heartbeat, and the steps `heartbeat.tick` and `heartbeat.stop` call it.",
-    "flush": "Each scenario ends with flush: an SDK that queues pings sends them there (SPEC section 11)."
+    "flush": "Each scenario ends with flush: an SDK that queues pings sends them there (SPEC section 11).",
+    "monitor": "`schedule` is always a cron expression string, matched as given; an interval goes as `interval_seconds`, a whole number. null in a `monitor` means the key is absent, so a row pins that the other one is not sent.",
+    "scheduler": "Capability `scheduler`: SDKs with a scheduler hook (SPEC section 11). `{do: 'scheduledJob', args: [name, schedule, handle?]}` runs one job of the SDK's scheduler integration to the end, with its nested `steps` as the job's body. `schedule` is the framework's own: a cron string, or `{every: seconds}` for an interval schedule. `handle` is the handle the app named the job with, absent when it named none."
   },
   "scenarios": [
     {
@@ -289,7 +291,8 @@
                 "name": "Nightly sync",
                 "schedule": "0 3 * * *",
                 "timezone": "Europe/Amsterdam",
-                "grace": 10
+                "grace": 10,
+                "interval_seconds": null
               }
             }
           },
@@ -300,7 +303,8 @@
               "monitor": {
                 "name": "Hourly export",
                 "interval_seconds": 3600,
-                "grace": 5
+                "grace": 5,
+                "schedule": null
               }
             }
           }
@@ -894,6 +898,243 @@
         "requests": {
           "/v1/check-ins": 2
         }
+      }
+    },
+    {
+      "name": "a scheduled job with a cron schedule sends it as a string",
+      "capability": "scheduler",
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "SyncOrders",
+            "0 3 * * *",
+            "nightly-sync"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "nightly-sync",
+              "status": "start",
+              "monitor": {
+                "schedule": "0 3 * * *",
+                "interval_seconds": null
+              }
+            }
+          },
+          {
+            "checkIn": {
+              "handle": "nightly-sync",
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a scheduled job on an interval sends interval_seconds, never a number in schedule",
+      "capability": "scheduler",
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "ExportHourly",
+            {
+              "every": 3600
+            },
+            "hourly-export"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "hourly-export",
+              "status": "start",
+              "monitor": {
+                "interval_seconds": 3600,
+                "schedule": null
+              }
+            }
+          },
+          {
+            "checkIn": {
+              "handle": "hourly-export",
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a scheduled job the app did not name never checks in",
+      "capability": "scheduler",
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "ExportHourly",
+            {
+              "every": 3600
+            }
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 0
+        }
+      }
+    },
+    {
+      "name": "heartbeats all checks in every scheduled job by its name",
+      "capability": "scheduler",
+      "options": {
+        "heartbeats": "all"
+      },
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "Hourly Sync",
+            "0 * * * *"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "hourly-sync",
+              "status": "start",
+              "monitor": {
+                "schedule": "0 * * * *"
+              }
+            }
+          },
+          {
+            "checkIn": {
+              "handle": "hourly-sync",
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "heartbeats all is off in development",
+      "capability": "scheduler",
+      "options": {
+        "heartbeats": "all",
+        "environment": "development"
+      },
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "Hourly Sync",
+            "0 * * * *"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 0
+        }
+      }
+    },
+    {
+      "name": "a scheduled job more often than once a minute runs unwatched with a warning",
+      "capability": "scheduler",
+      "steps": [
+        {
+          "do": "scheduledJob",
+          "args": [
+            "Poller",
+            {
+              "every": 30
+            },
+            "poller"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                "done"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 0
+        },
+        "logged": [
+          "warn"
+        ]
       }
     }
   ]

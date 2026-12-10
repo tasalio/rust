@@ -42,3 +42,21 @@ fn the_global_client_has_one_owner_and_init_replaces_a_closed_one() {
     drop(third);
     assert!(tasalio::client().capture_message("closed again", Level::Error).is_none());
 }
+
+#[test]
+fn heartbeats_all_reads_as_the_default_without_a_warning() {
+    // SAFETY: the one test here that reads TASALIO_HEARTBEATS; the other never checks in.
+    unsafe { std::env::set_var("TASALIO_HEARTBEATS", "all") };
+    for (environment, sent) in [("production", true), ("development", false)] {
+        let (bodies, logged): (Arc<Mutex<String>>, Arc<Mutex<Vec<Level>>>) = Default::default();
+        let seen = logged.clone();
+        let client = tasalio::Client::new(
+            options(&bodies).environment(environment).logger(move |level, _: &str| seen.lock().unwrap().push(level)),
+        );
+        client.check_in("nightly-sync", tasalio::CheckIn::Ok, None);
+        assert!(client.flush(Some(Duration::from_secs(5))));
+        assert_eq!(bodies.lock().unwrap().contains("nightly-sync"), sent, "{environment}");
+        assert!(!logged.lock().unwrap().contains(&Level::Warn), "{environment}");
+    }
+    unsafe { std::env::remove_var("TASALIO_HEARTBEATS") };
+}
