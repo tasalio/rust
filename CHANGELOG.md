@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.1
 
 - Spans send `url.full` and `http.url` without their query and with token-like path segments as `*`, and `url.path` and `http.target` the same way, whether the span came from `tracing`, `start_span` or a `before_send_span` hook (spec 1.5.1, section 19.5).
 
