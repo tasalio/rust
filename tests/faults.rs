@@ -7,7 +7,7 @@ use axum::http::{Request, Response, StatusCode};
 use common::{Mode, Stub};
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
-use tasalio::{Client, Level, Options};
+use tasalio::{CheckIn, Client, Level, Options};
 use tower::{Layer, Service, ServiceExt};
 
 const REQUESTS: usize = 300;
@@ -71,4 +71,20 @@ fn a_full_queue_drops_the_oldest_and_never_blocks() {
         client.track("tick", tasalio::json!({ "i": i, "blob": "x".repeat(200) }));
     }
     assert!(started.elapsed() < Duration::from_secs(5), "2000 tracks took {:?}", started.elapsed());
+}
+
+#[test]
+fn close_sends_a_heartbeat_queued_while_another_was_on_the_wire() {
+    let stub = Stub::start(Mode::Pause(300));
+    let client = Client::new(Options::new().key("tsl_sk_test").host(&stub.url).logger(|_, _| {}));
+    client.check_in("nightly", CheckIn::Start, None);
+    let on_the_wire = || stub.seen.lock().unwrap().iter().any(|(line, _)| line.contains("/start "));
+    while !on_the_wire() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    client.check_in("nightly", CheckIn::Ok, None);
+    assert!(client.close(Some(Duration::from_secs(5))));
+    let lines: Vec<String> = stub.seen.lock().unwrap().iter().map(|(line, _)| line.clone()).collect();
+    assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly/start ")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly HTTP")), "{lines:?}");
 }

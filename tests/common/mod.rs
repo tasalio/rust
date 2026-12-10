@@ -13,6 +13,8 @@ pub enum Mode {
     Down,
     /// Answers after 10 seconds.
     Slow,
+    /// Answers after this many milliseconds.
+    Pause(u64),
     Status(u16),
     /// Closes the connection without a word.
     Reset,
@@ -92,6 +94,10 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
             Mode::Status(status) => out.write_all(answer(status).as_bytes()),
             Mode::Slow => {
                 std::thread::sleep(Duration::from_secs(10));
+                out.write_all(answer(202).as_bytes())
+            }
+            Mode::Pause(ms) => {
+                std::thread::sleep(Duration::from_millis(ms));
                 out.write_all(answer(202).as_bytes())
             }
             Mode::Reset | Mode::Down => return,

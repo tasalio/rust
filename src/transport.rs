@@ -371,6 +371,10 @@ impl Shared {
                 self.send_report();
             }
             let mut st = self.lock();
+            // A heartbeat queued while this pass was sending goes out before a flush answers or the sender exits.
+            if !st.pings.is_empty() {
+                continue;
+            }
             let flushes: Vec<Flush> = st.flushes.drain(..flushes).collect();
             for flush in flushes {
                 let pending = st.queues.iter().flatten().any(|e| (flush.lower..flush.upto).contains(&e.seq));

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- A heartbeat queued while another ping was being sent is now sent before `flush()` answers or `close()` returns. Before, a short-lived process (a cron command, a scheduler run) could exit with its `ok` unsent, so a fast job's monitor reported a missed run.
+
 ## 0.3.0
 
 Implements Tasalio SDK spec 1.4.0.
