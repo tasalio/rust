@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0
+
+Implements Tasalio SDK spec 1.5.0.
+
+### Behaviour
+
+- Breaking: every string sent is searched for secrets, and what is found reads `[Filtered]`: bearer and basic credentials, URLs with a password, private keys, JSON web tokens, cloud and payment keys, card numbers and IBANs that pass their checksum, your Tasalio key, `redact_values`, and the value of every environment variable with a sensitive name (`redact_env_values(false)` turns that last one off). It covers error messages, source lines, breadcrumbs, properties, traits, tags, context, span names and attributes, log bodies and attributes, and heartbeat output. Keys are split at acronyms too, so `AWSSecretKey` is filtered, and `redacted_keys` takes `/pattern/i`.
+- Breaking: redaction runs after the `before_*` hooks. A hook sees the record as the app made it, and cannot bring a secret back.
+- Breaking: heartbeats are named by handle. `check_in("nightly-sync", ..)` goes to `POST /v1/check-ins` with the secret key; only a 32-character hex token is still sent to its own address without a key. Nothing is sent while `environment` is `development`, `dev`, `local`, `test` or `testing`, unless `heartbeats(true)`.
+- Breaking: logs below `log_level` (default `Level::Info`) are not sent, and at most `max_logs_per_second` (1000, after a burst of ten times that) are; at most `max_errors_per_minute` (100) occurrences of one error are sent. What is dropped is counted.
+- Breaking: `max_queue_size` is 10,000 by default and counts events, identifies and errors together, and logs and spans together; `max_queue_bytes` (16 MiB) bounds all of them. Logs and spans never push out an event, an error or a check-in.
+- Breaking: `init` flushes on `SIGTERM` and `SIGINT` on Linux, macOS and FreeBSD, then lets the signal end the process as it would have. An app with its own handler is left alone; `handle_signals(false)` turns it off.
+- Breaking: `Client::log` takes its message as `impl ToJson` instead of `&str`. A string is the body as before; an object becomes attributes. `Client::log_error` logs an error with `exception.type` and `exception.message`.
+- Breaking: `flush` and `close` return `false` at once when called from a `before_*` hook, the logger or the transport, where they could only wait on themselves.
+- `check_in_with` and `CheckInOptions` carry a run's duration, output and `Monitor` config; a check-in for a new handle creates the heartbeat. `with_heartbeat_monitor` and `heartbeat_monitor` send the schedule with the start. `start_heartbeat` pings for a worker with no runs to report. Check-ins are sent in order, each tried up to three times, and stop for a handle after a `404`. Exit code 0 is `ok`.
+- Feature `tokio-cron-scheduler`: `scheduler::job` makes a cron job that checks in under the handle you give it and sends its schedule.
+- `flush_async` flushes without blocking a thread of the runtime.
+- One deadline covers a request, from name resolution to the last byte. `408` is retried like `503`. A `Retry-After` is followed for an hour at most. An HTML answer is a network failure, whatever its status. A kept-alive connection that ends before a response byte costs one resend on a new connection. A batch halves after a timeout. Every request says when it was sent (`sent_at`).
+- `CallOptions::event_id` and `CallOptions::timestamp` set an error's id, and an error's or event's time.
+- `request_headers` names headers to send beside the seven safe ones. `server_name` is sent as `host.name`; the machine's own name is never read. `source_context_lines` sets the lines of source around a frame, read from regular files of 2 MB at most.
+- A request from a crawler, a headless browser or an uptime probe makes no trace. Its errors are still sent.
+- A value passed to `json!` whose type has no `ToJson` is sent as the name of its type.
+- One error value reported by a `tracing::error!` and by `capture_error` is sent once.
+- A span's duration comes from the monotonic clock.
+- A request through the tower layer allocates 5 KiB, down from 16 KiB, and `track` 3.6 KiB, down from 10 KiB. CI fails a change that takes either past its budget.
+
 ## 0.3.2
 
 - Tags, from `Options::tag`, `set_tag`, `set_tags` or `CallOptions::tag`, and traits passed to `identify` or `set_traits` now read `[Filtered]` under a key matching the redaction list or `redacted_keys`, like properties, context, breadcrumb data, span and log attributes already did.

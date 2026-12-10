@@ -409,19 +409,26 @@ let options = tasalio::Options::new().traces_sampler(|ctx| {
 
 ## Overhead
 
-`cargo bench --bench overhead --all-features`, on a Linux container on Apple silicon (arm64):
+`cargo bench --bench overhead --all-features`, on a Linux container on Apple silicon (arm64),
+beside the budget the Tasalio SDK spec sets where it has one:
 
-| What | Cost |
-|---|---|
-| `track` | 5.2 µs |
-| `log` | 3.2 µs |
-| `capture_message` (no stack, the default) | 1.9 µs |
-| `capture_message` with `attach_stacktrace` | 4.0 µs |
-| `tracing::info!` inside a span (log, breadcrumb, span) | 16 µs |
-| A request through `TasalioLayer` | +3.5 µs |
-| A future polled in its own scope | +0.4 µs per poll |
-| Memory of a full queue (1000 events and 1000 logs) | 860 KiB |
-| The send path, per record, on the SDK's thread | 0.24 µs |
+| What | Cost | Budget |
+|---|---|---|
+| `track` | 2.1 µs, 3.6 KiB allocated | 10 µs, 4 KiB |
+| `log` | 2.6 µs | |
+| `capture_message`, the first of its kind (no stack, the default) | 2.7 µs | 100 µs |
+| `capture_message`, a repeat inside five seconds | 0.9 µs | 5 µs |
+| `capture_message` with `attach_stacktrace` | 5.1 µs | |
+| `tracing::info!` inside a span (log, breadcrumb, span) | 8.8 µs | |
+| A request through `TasalioLayer` | +3.3 µs p50, +31 µs p99, 5.0 KiB allocated | 20 µs, 100 µs, 8 KiB |
+| A future polled in its own scope | +0.5 µs per poll | |
+| Memory of a queue of 1,000 events of 1 KiB | 1.05 MiB | 2 MiB |
+| The send path, per record, on the SDK's thread | 2.0 µs | 5 µs |
+| Requests for 1,000 events in 10 flushes, and connections opened | 10, 1 | |
+
+CI runs the same benchmark on every pull request, on the base branch and on the change. Bytes and
+allocations per call, the queue's size, requests and connections fail the change past their budget
+or past the base plus 10%; a timing fails at twice the base.
 
 The app's own thread never waits on the network: `tests/faults.rs` runs 300 requests against an
 ingest that is down, slow (10 s), answering 500, 429 or 413, resetting connections, or returning
@@ -433,8 +440,8 @@ garbage, and checks every status code and the latency against a run without the 
   release at least six months old, and only in a minor release, listed in the
   [changelog](https://github.com/tasalio/rust/blob/main/CHANGELOG.md). CI checks every feature on
   1.89.
-- **Frameworks:** axum 0.8, actix-web 4, tracing-subscriber 0.3, reqwest 0.13, hyper 1, anyhow 1 and
-  eyre 0.6. A new major of one of them is supported within a minor release of this crate.
+- **Frameworks:** axum 0.8, actix-web 4, tracing-subscriber 0.3, reqwest 0.13, hyper 1, anyhow 1,
+  eyre 0.6 and tokio-cron-scheduler 0.15. A new major of one of them is supported within a minor release of this crate.
 - **Platforms:** Linux, macOS and Windows, tested in CI.
 - **Versions:** semver. Before 1.0, a breaking change raises the minor version (0.2 to 0.3) and a
   patch release never breaks. `cargo-semver-checks` guards every change. `Options` and
