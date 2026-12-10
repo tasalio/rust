@@ -552,7 +552,7 @@ impl Client {
 
     #[track_caller]
     pub fn capture_error_with(&self, err: &(dyn std::error::Error + 'static), call: &CallOptions) -> Option<String> {
-        let error = Captured::new(error::exceptions(err), Stack::Here, "manual");
+        let error = Captured::new(error::exceptions(err), Stack::Here, "manual").of(err);
         self.capture(error.at(std::panic::Location::caller()), call)
     }
 
@@ -626,19 +626,22 @@ impl Client {
             shared.record("event_processor", "error", 1);
             return None;
         }
-        let shape = format!("{kind}|{value}|{}|{user:?}|{device:?}", error.at);
+        // One shape is one place, or one error value: the logger and a handler report the same
+        // object from two places.
+        let shape = |place: &str| format!("{kind}|{value}|{place}|{user:?}|{device:?}");
+        let shapes = [Some(shape(&error.at)), error.object.map(|object| shape(&format!("@{object:x}")))];
         {
             let mut seen = lock(&self.inner.seen);
             let now = Instant::now();
             seen.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(5));
-            if seen.iter().any(|(s, _)| *s == shape) {
+            if seen.iter().any(|(s, _)| shapes.iter().flatten().any(|shape| shape == s)) {
                 drop(seen);
                 diag.debug("dropped a repeat of the same error within 5 seconds");
                 shared.record("deduplicated", "error", 1);
                 return None;
             }
-            seen.push_back((shape, now));
-            if seen.len() > 20 {
+            seen.extend(shapes.into_iter().flatten().map(|shape| (shape, now)));
+            while seen.len() > 40 {
                 seen.pop_front();
             }
         }
@@ -1703,11 +1706,18 @@ pub(crate) struct Captured<'a> {
     pub level: &'static str,
     pub mechanism: &'static str,
     pub synthetic: bool,
+    /// Where the error value lives: one failure seen by the logger and by a handler is one object.
+    pub object: Option<usize>,
 }
 
 impl<'a> Captured<'a> {
     pub(crate) fn new(exceptions: Vec<Value>, stack: Stack<'a>, mechanism: &'static str) -> Self {
-        Captured { exceptions, stack, at: String::new(), level: "error", mechanism, synthetic: false }
+        Captured { exceptions, stack, at: String::new(), level: "error", mechanism, synthetic: false, object: None }
+    }
+
+    pub(crate) fn of(mut self, err: &dyn std::error::Error) -> Self {
+        self.object = Some(std::ptr::from_ref(err).cast::<()>() as usize);
+        self
     }
 
     pub(crate) fn at(mut self, at: &std::panic::Location<'_>) -> Self {

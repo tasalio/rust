@@ -81,6 +81,10 @@ name = "privacy"
 required-features = ["axum"]
 
 [[test]]
+name = "traps"
+required-features = ["axum", "actix", "tracing"]
+
+[[test]]
 name = "faults"
 required-features = ["axum"]
 

@@ -59,7 +59,8 @@ impl TasalioLayer {
 struct Fields {
     message: Option<String>,
     attributes: Map<String, Value>,
-    error: Option<Vec<Value>>,
+    /// The error field's cause chain, and where the error value lives.
+    error: Option<(Vec<Value>, usize)>,
     error_text: Option<String>,
     name: Option<String>,
     kind: Option<u8>,
@@ -107,7 +108,7 @@ impl Visit for Fields {
         self.put(field, json!(value));
     }
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.error.get_or_insert_with(|| error::exceptions(value));
+        self.error.get_or_insert_with(|| (error::exceptions(value), std::ptr::from_ref(value).cast::<()>() as usize));
         self.put(field, json!(util::truncate(&value.to_string(), LONGEST)));
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
@@ -222,7 +223,7 @@ where
         });
         let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
         let mut attributes = fields.attributes;
-        let first = fields.error.as_ref().and_then(|chain| chain.first());
+        let first = fields.error.as_ref().and_then(|(chain, _)| chain.first());
         let message = match (fields.message, first) {
             (Some(message), _) => Some(message),
             (None, Some(first)) => {
@@ -246,12 +247,13 @@ where
         }
         if level >= Level::Error {
             let exceptions = match (fields.error, fields.error_text) {
-                (Some(exceptions), _) => Some(exceptions),
-                (None, Some(text)) => Some(vec![error::exception(&error::type_from_debug(&text), &text)]),
+                (Some((exceptions, object)), _) => Some((exceptions, Some(object))),
+                (None, Some(text)) => Some((vec![error::exception(&error::type_from_debug(&text), &text)], None)),
                 _ => None,
             };
-            if let Some(exceptions) = exceptions {
+            if let Some((exceptions, object)) = exceptions {
                 let mut error = Captured::new(exceptions, Stack::Here, "logger");
+                error.object = object;
                 error.at = format!("{}:{}", meta.file().unwrap_or(meta.target()), meta.line().unwrap_or(0));
                 client.capture(error, &CallOptions::default());
             }
