@@ -6,6 +6,7 @@ mod common;
 use axum::http::{Request, Response, StatusCode};
 use common::{Mode, Stub};
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tasalio::{CheckIn, Client, Level, Options};
 use tower::{Layer, Service, ServiceExt};
@@ -87,4 +88,38 @@ fn close_sends_a_heartbeat_queued_while_another_was_on_the_wire() {
     let lines: Vec<String> = stub.seen.lock().unwrap().iter().map(|(line, _)| line.clone()).collect();
     assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly/start ")), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly HTTP")), "{lines:?}");
+}
+
+#[test]
+fn at_most_100_heartbeats_wait_and_the_newest_are_dropped() {
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let (sent, warned) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+    let (log, door, said) = (sent.clone(), gate.clone(), warned.clone());
+    let client = Client::new(
+        Options::new()
+            .key("tsl_sk_test")
+            .host("http://ingest.test")
+            .logger(move |_, message| said.lock().unwrap().push(message.to_owned()))
+            .transport(move |req: tasalio::HttpRequest| {
+                if req.url.contains("/v1/check-ins/") {
+                    log.lock().unwrap().push(req.url);
+                    drop(door.lock().unwrap());
+                }
+                tasalio::HttpResponse { status: 202, ..Default::default() }
+            }),
+    );
+    client.check_in("nightly", CheckIn::Start, Some("on-the-wire"));
+    while sent.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for i in 0..150 {
+        client.check_in("nightly", CheckIn::Ok, Some(&i.to_string()));
+    }
+    drop(held);
+    assert!(client.close(Some(Duration::from_secs(5))));
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 101);
+    assert!(sent[100].ends_with("?rid=99"), "{}", sent[100]);
+    assert!(warned.lock().unwrap().iter().any(|m| m.contains("heartbeat")), "{:?}", warned.lock().unwrap());
 }

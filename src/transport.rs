@@ -136,6 +136,7 @@ const CATEGORIES: [&[&str]; 4] = [&["event", "identify"], &["error"], &["log"], 
 const MAX_ITEMS: [usize; 4] = [1000, 50, 1000, 1000];
 const MAX_BODY_BYTES: usize = 5_242_880;
 const MONTHLY_HOLD: u64 = 21_600;
+const MAX_PINGS: usize = 100;
 const MAX_ATTEMPTS: u32 = 10;
 const MAX_NETWORK_ATTEMPTS: u32 = 3;
 
@@ -309,10 +310,20 @@ impl Shared {
 
     pub(crate) fn ping(&self, request: HttpRequest) {
         let mut st = self.lock();
-        if !st.closing {
-            st.pings.push_back(request);
-            self.wake.notify_one();
+        if st.closing {
+            return;
         }
+        // The newest is dropped: dropping the oldest would send finishes whose start was lost.
+        if st.pings.len() >= MAX_PINGS {
+            drop(st);
+            return self.cfg.diag.log(
+                Level::Warn,
+                "heartbeat_full",
+                &format!("a heartbeat ping was dropped: {MAX_PINGS} are already waiting to be sent"),
+            );
+        }
+        st.pings.push_back(request);
+        self.wake.notify_one();
     }
 
     pub(crate) fn record(&self, reason: &'static str, category: &'static str, quantity: u64) {
