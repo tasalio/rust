@@ -82,8 +82,21 @@ pub enum CheckIn {
     Start,
     Ok,
     Fail,
-    /// The job's exit code; 0 is success.
+    /// The job's exit code; 0 is success. Build it with `From<i32>` or `From<ExitStatus>`, which
+    /// send a code outside 0–255 or a kill by signal as `Fail`; `as u8` would wrap 256 to success.
     Exit(u8),
+}
+
+impl From<i32> for CheckIn {
+    fn from(code: i32) -> CheckIn {
+        u8::try_from(code).map_or(CheckIn::Fail, CheckIn::Exit)
+    }
+}
+
+impl From<std::process::ExitStatus> for CheckIn {
+    fn from(status: std::process::ExitStatus) -> CheckIn {
+        status.code().map_or(CheckIn::Fail, CheckIn::from)
+    }
 }
 
 pub(crate) struct Inner {
@@ -1473,6 +1486,26 @@ mod tests {
         for (url, auth) in seen.iter() {
             let want = (!url.contains("/v1/check-ins/")).then(|| "Bearer tsl_sk_test".to_owned());
             assert_eq!(auth, &want, "{url}");
+        }
+    }
+
+    #[test]
+    fn exit_codes_outside_a_byte_and_signals_are_failures() {
+        assert_eq!(CheckIn::from(0), CheckIn::Exit(0));
+        assert_eq!(CheckIn::from(3), CheckIn::Exit(3));
+        assert_eq!(CheckIn::from(256), CheckIn::Fail);
+        assert_eq!(CheckIn::from(-1), CheckIn::Fail);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(CheckIn::from(std::process::ExitStatus::from_raw(3 << 8)), CheckIn::Exit(3));
+            assert_eq!(CheckIn::from(std::process::ExitStatus::from_raw(9)), CheckIn::Fail);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            assert_eq!(CheckIn::from(std::process::ExitStatus::from_raw(3)), CheckIn::Exit(3));
+            assert_eq!(CheckIn::from(std::process::ExitStatus::from_raw(256)), CheckIn::Fail);
         }
     }
 

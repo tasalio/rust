@@ -3,6 +3,7 @@
 ## 0.3.2
 
 - Tags, from `Options::tag`, `set_tag`, `set_tags` or `CallOptions::tag`, and traits passed to `identify` or `set_traits` now read `[Filtered]` under a key matching the redaction list or `redacted_keys`, like properties, context, breadcrumb data, span and log attributes already did.
+- `CheckIn` converts from an `i32` exit code and from `std::process::ExitStatus`. A code outside 0–255 or a process killed by a signal is sent as `fail`. Before, the only way in was `CheckIn::Exit(code as u8)`, which turned exit code 256 into 0, a success.
 
 ## 0.3.1
 

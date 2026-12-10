@@ -388,7 +388,7 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
             }
             "checkIn" => {
                 let status = match arg(1) {
-                    Value::Int(n) => CheckIn::Exit(n as u8),
+                    Value::Int(n) => i32::try_from(n).map_or(CheckIn::Fail, CheckIn::from),
                     s if s == "start" => CheckIn::Start,
                     s if s == "fail" => CheckIn::Fail,
                     _ => CheckIn::Ok,

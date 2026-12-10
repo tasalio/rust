@@ -286,8 +286,9 @@ scheduler.add(Job::new_async("0 0 * * * *", |_, _| Box::pin(async {
 ```
 
 `heartbeat` (and `with_heartbeat` for blocking jobs) pings start, then ok or fail with the job's
-error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself. Pings never
-make the job wait. The token is a ping's only credential: pings carry no key.
+error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself; for a child
+process pass `status.into()`, which reports a kill by signal or a code outside 0–255 as fail. Pings
+never make the job wait. The token is a ping's only credential: pings carry no key.
 
 ## Flush and close
 
