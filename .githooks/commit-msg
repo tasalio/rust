@@ -1,0 +1,7 @@
+#!/bin/sh
+# Rejects other vendors' names and attribution trailers. Enable once per clone: git config core.hooksPath .githooks
+root=$(git rev-parse --show-toplevel)
+for guard in "$root/bin/no-competitors" "$root/../spec/bin/no-competitors" "$root/.spec/bin/no-competitors"; do
+  [ -x "$guard" ] && exec "$guard" --message "$1"
+done
+echo "commit-msg: tasalio/spec is not beside this clone, so the message was not checked" >&2
