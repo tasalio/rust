@@ -1,5 +1,7 @@
 //! What leaves about a request: seven safe headers, the route or a reduced path, and outgoing
-//! URLs without userinfo or tokens (SPEC section 19).
+//! URLs without userinfo or tokens; and no value under a redacted key anywhere (SPEC section 19).
+
+mod common;
 
 use axum::http::Request;
 use std::sync::{Arc, Mutex};
@@ -107,4 +109,34 @@ fn outgoing_urls_lose_userinfo_and_tokens() {
     let span = spans.lock().unwrap().pop().unwrap();
     let full = span["attributes"].as_array().unwrap().iter().find(|a| a["key"] == json!("url.full")).cloned();
     assert_eq!(full.unwrap()["value"]["stringValue"], json!("https://api.telegram.org/*/sendMessage"));
+}
+
+#[test]
+fn every_surface_filters_redacted_keys() {
+    let sent = Arc::new(Mutex::new(String::new()));
+    let log = sent.clone();
+    let options =
+        Options::new().key("tsl_sk_test").host("http://ingest.test").tag("deploy_token", "zzzzzzzzz0").transport(
+            move |req: tasalio::HttpRequest| {
+                log.lock().unwrap().push_str(&common::text(&req.body));
+                HttpResponse { status: 202, ..Default::default() }
+            },
+        );
+    let client = Client::new(options);
+    client.with_scope(|| {
+        client.identify("u1", json!({ "password": "zzzzzzzzz1" }), json!({ "api_key": "zzzzzzzzz2" }));
+        client.register(json!({ "session_id": "zzzzzzzzz3" }));
+        client.track("signed_in", json!({ "secret": "zzzzzzzzz4" }));
+        client.set_tag("auth", "zzzzzzzzz5");
+        client.set_context("cookie", "zzzzzzzzz6");
+        client.add_breadcrumb(json!({ "message": "m", "data": { "jwt": "zzzzzzzzz7" } }));
+        client.log(tasalio::Level::Info, "log", json!({ "csrf": "zzzzzzzzz8" }));
+        let call = tasalio::CallOptions::new().tag("bearer", "zzzzzzzzz9").context(json!({ "pwd": "zzzzzzzzz10" }));
+        client.capture_message_with("x", tasalio::Level::Error, &call);
+        client.start_span_with("s", json!({ "credential": "zzzzzzzzz11" }), || ());
+    });
+    assert!(client.flush(None));
+    let sent = sent.lock().unwrap();
+    assert!(!sent.contains("zzzzzzzzz"), "{sent}");
+    assert_eq!(sent.matches("[Filtered]").count(), 12, "{sent}");
 }

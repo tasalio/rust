@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Tags, from `Options::tag`, `set_tag`, `set_tags` or `CallOptions::tag`, and traits passed to `identify` or `set_traits` now read `[Filtered]` under a key matching the redaction list or `redacted_keys`, like properties, context, breadcrumb data, span and log attributes already did.
+
 ## 0.3.1
 
 - A heartbeat queued while another ping was being sent is now sent before `flush()` answers or `close()` returns. Before, a short-lived process (a cron command, a scheduler run) could exit with its `ok` unsent, so a fast job's monitor reported a missed run.

@@ -461,8 +461,15 @@ impl Client {
             }
             (tags, context, json!(scope.breadcrumbs), scope.request.clone())
         });
-        let tags: Map<String, Value> =
-            tags.into_iter().take(32).map(|(k, v)| (util::truncate(&k, 32), json!(util::truncate(&v, 200)))).collect();
+        let tags: Map<String, Value> = tags
+            .into_iter()
+            .take(32)
+            .map(|(k, v)| {
+                let v =
+                    if util::redacted(&k, &opts.redacted_keys) { "[Filtered]".into() } else { util::truncate(&v, 200) };
+                (util::truncate(&k, 32), json!(v))
+            })
+            .collect();
         let context = util::properties(Value::Object(context), &opts.redacted_keys);
         let (trace_id, span_id) = self.trace_ids();
         let event_id = util::uuid();
@@ -621,7 +628,12 @@ impl Client {
 
     fn send_traits(&self, user: String, device: Option<String>, set: Value, set_once: Value, unset: Vec<String>) {
         let Some(shared) = self.live() else { return };
-        let (set, set_once, unset, drops) = traits(&set, &set_once, &unset);
+        let (mut set, mut set_once, unset, drops) = traits(&set, &set_once, &unset);
+        for (key, value) in set.iter_mut().chain(set_once.iter_mut()) {
+            if util::redacted(key, &self.opts().redacted_keys) {
+                *value = json!("[Filtered]");
+            }
+        }
         for (key, code) in drops {
             self.inner.diag.log(Level::Warn, "trait", &format!("trait {key:?} dropped ({code})"));
         }
