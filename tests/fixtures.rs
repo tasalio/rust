@@ -6,25 +6,70 @@ use axum::body::Body;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tasalio::{CallOptions, CheckIn, Client, HttpRequest, HttpResponse, Level, Map, Options, ToJson, Value, json};
+use tasalio::{
+    CallOptions, CheckIn, CheckInOptions, Client, Heartbeat, HttpRequest, HttpResponse, Level, Map, Monitor, Options,
+    ToJson, Value, json,
+};
 use tracing_subscriber::layer::SubscriberExt;
 
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 type HostRequest = (String, Vec<(String, String)>);
 
+const KEY: &str = "tsl_sk_test";
+
 #[derive(Default)]
 struct Wire {
     requests: Mutex<Vec<(String, String, Value)>>,
+    /// Beside each request: its body as sent, decompressed, and its `Authorization` header.
+    raw: Mutex<Vec<(String, Option<String>)>>,
     script: Mutex<Vec<Value>>,
     config: Mutex<Option<(u16, Value)>>,
     logged: Mutex<Vec<Level>>,
     host: Mutex<Vec<HostRequest>>,
     unreachable: AtomicBool,
+    /// The runner's fake clock, in milliseconds: `delayMs` and `advance` run on it.
+    clock: AtomicU64,
+    /// The runtime's own HTTP client logs a debug line for every request it makes.
+    chatty: AtomicBool,
+    client: OnceLock<Client>,
+}
+
+impl Wire {
+    /// Writes a line through the logger the SDK hooks, as the app or its HTTP client would.
+    fn hooked(&self, level: Level, line: &str) {
+        let Some(client) = self.client.get() else { return };
+        let subscriber = tracing_subscriber::registry().with(tasalio::tracing::layer(client));
+        tracing::subscriber::with_default(subscriber, || match level {
+            Level::Trace | Level::Debug => tracing::debug!("{line}"),
+            Level::Info => tracing::info!("{line}"),
+            Level::Warn => tracing::warn!("{line}"),
+            Level::Error | Level::Fatal => tracing::error!("{line}"),
+        });
+    }
+}
+
+static SIDE_EFFECTS: AtomicUsize = AtomicUsize::new(0);
+
+/// A value whose every hook counts a call. It has no `ToJson`, so `json!` sends its type name.
+struct SideEffect;
+
+impl std::fmt::Display for SideEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        SIDE_EFFECTS.fetch_add(1, Ordering::Relaxed);
+        f.write_str("side effect")
+    }
+}
+
+impl std::fmt::Debug for SideEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        SIDE_EFFECTS.fetch_add(1, Ordering::Relaxed);
+        f.write_str("SideEffect")
+    }
 }
 
 fn respond(status: u16, body: &Value, headers: &Value) -> HttpResponse {
@@ -67,6 +112,9 @@ fn transport(wire: Arc<Wire>) -> impl Fn(HttpRequest) -> HttpResponse + Send + S
             return HttpResponse::default();
         }
         let url = req.url.trim_start_matches("http://ingest.test").to_owned();
+        if wire.chatty.load(Ordering::Relaxed) {
+            wire.hooked(Level::Debug, &format!("http client: {} {url}", req.method));
+        }
         let (path, query) =
             url.split_once('?').map_or((url.clone(), String::new()), |(p, q)| (p.to_owned(), q.to_owned()));
         if path == "/v1/config" {
@@ -76,11 +124,24 @@ fn transport(wire: Arc<Wire>) -> impl Fn(HttpRequest) -> HttpResponse + Send + S
             };
         }
         let raw = common::text(&req.body);
-        let body = raw.parse().unwrap_or(Value::String(raw));
+        let body = raw.parse().unwrap_or(Value::String(raw.clone()));
+        let authorization = req.headers.iter().find(|h| h.0.eq_ignore_ascii_case("authorization")).map(|h| h.1.clone());
         wire.requests.lock().unwrap().push((path.clone(), query, body.clone()));
+        wire.raw.lock().unwrap().push((raw, authorization));
         let mut script = wire.script.lock().unwrap();
         if let Some(i) = script.iter().position(|r| r["endpoint"].as_str().is_none_or(|e| e == path)) {
             let r = script.remove(i);
+            drop(script);
+            if let Some(delay) = r["delayMs"].as_u64() {
+                let until = wire.clock.load(Ordering::Relaxed) + delay;
+                let patience = Instant::now() + Duration::from_secs(5);
+                while wire.clock.load(Ordering::Relaxed) < until && Instant::now() < patience {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            if r["status"] == 0 {
+                return HttpResponse::default();
+            }
             let mut headers = r["headers"].clone();
             if let Some(map) = headers.as_object_mut() {
                 for v in map.values_mut() {
@@ -94,7 +155,7 @@ fn transport(wire: Arc<Wire>) -> impl Fn(HttpRequest) -> HttpResponse + Send + S
         if path == "/v1/logs" || path == "/v1/traces" {
             return respond(200, &json!({}), &Value::Null);
         }
-        if path.starts_with("/v1/check-ins/") {
+        if path.starts_with("/v1/check-ins") {
             return respond(200, &json!({"ok": true}), &Value::Null);
         }
         let n = body["batch"].as_array().map_or(0, Vec::len) + body["errors"].as_array().map_or(0, Vec::len);
@@ -109,6 +170,7 @@ enum Data {
     Map(Vec<(String, Data)>),
     Throwing,
     NoJson,
+    SideEffect,
 }
 
 impl ToJson for Data {
@@ -118,6 +180,7 @@ impl ToJson for Data {
             Data::Map(entries) => entries.iter().map(|(k, v)| (k.as_str(), v.to_json())).collect(),
             Data::Throwing => Value::Null,
             Data::NoJson => json!([f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+            Data::SideEffect => json!(SideEffect),
         }
     }
 }
@@ -139,6 +202,7 @@ fn hostile(kind: &str) -> Data {
         "huge" => Data::Plain(json!("x".repeat(5 << 20))),
         "bad_text" => Data::Plain(json!("\u{fffd}\u{0}")),
         "throwing_accessor" => Data::Throwing,
+        "side_effect" => Data::SideEffect,
         _ => Data::NoJson,
     }
 }
@@ -162,6 +226,7 @@ fn text(v: &Value) -> String {
             "null" => String::new(),
             "integer" => "42".into(),
             "huge" => "x".repeat(5 << 20),
+            "huge_stack" => "at app::handler (src/handler.rs:1:1) ".repeat(10 << 20 >> 5),
             "bad_text" => "\u{fffd}".into(),
             other => format!("[{other}]"),
         },
@@ -201,6 +266,12 @@ fn call_options(v: &Value) -> CallOptions {
     if let Some(context) = v.get("context") {
         call = call.context(data(context));
     }
+    if let Some(id) = v["eventId"].as_str() {
+        call = call.event_id(id);
+    }
+    for (key, value) in v["tags"].as_object().into_iter().flatten() {
+        call = call.tag(key.clone(), text(value));
+    }
     call
 }
 
@@ -208,6 +279,50 @@ fn call_options(v: &Value) -> CallOptions {
 struct Env {
     clients: Vec<(String, Client, Arc<Wire>)>,
     closing: Arc<Mutex<Option<std::thread::JoinHandle<bool>>>>,
+    heartbeat: Arc<Mutex<Option<Heartbeat>>>,
+    /// Heartbeat scenarios run on the fake clock: a flush moves it while it waits.
+    pumped: bool,
+}
+
+/// Runs `wait` while the fake clock moves on, so retry waits and held answers pass.
+fn pump<T: Send>(env: &Env, client: &Client, wire: &Wire, wait: impl FnOnce() -> T + Send) -> T {
+    if !env.pumped {
+        return wait();
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let out = wait();
+            done.store(true, Ordering::Relaxed);
+            out
+        });
+        while !done.load(Ordering::Relaxed) {
+            wire.clock.fetch_add(250, Ordering::Relaxed);
+            client.__advance(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waiting.join().unwrap()
+    })
+}
+
+/// `repeat(s,n)` and `$key` inside the strings of a case.
+fn expand(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            while let Some(start) = text.find("repeat(") {
+                let Some(end) = text[start..].find(')').map(|i| start + i) else { break };
+                let Some((piece, times)) = text[start + 7..end].rsplit_once(',') else { break };
+                let repeated = piece.repeat(times.trim().parse().unwrap_or(0));
+                text.replace_range(start..=end, &repeated);
+            }
+            if text.contains("$key") {
+                *text = text.replace("$key", KEY);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(expand),
+        Value::Object(map) => map.values_mut().for_each(expand),
+        _ => {}
+    }
 }
 
 impl Env {
@@ -242,7 +357,7 @@ fn from_flow(flow: Flow) -> Outcome {
 fn run<'a>(env: &'a Env, steps: &'a [Value]) -> Fut<'a, Result<Flow, String>> {
     Box::pin(async move {
         for step in steps {
-            let absent = ["page", "registerOnce", "addPendingWork", "flushIfServerless"];
+            let absent = ["page", "registerOnce", "addPendingWork", "flushIfServerless", "query"];
             if step["capability"].as_str().is_some_and(|c| c != "common" && c != "server")
                 || absent.contains(&step["do"].as_str().unwrap_or(""))
             {
@@ -287,13 +402,24 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         match step["do"].as_str().unwrap_or("") {
             "track" => client.track_with(&text(&arg(0)), data(&arg(1)), &call_options(&arg(2))),
-            "flush" => return ret(client.flush(Some(Duration::from_secs(3)))),
+            "flush" => return ret(pump(env, client, wire, || client.flush(Some(Duration::from_secs(3))))),
             "close" if step["await"] == json!(false) => {
                 let c = client.clone();
                 *env.closing.lock().unwrap() = Some(std::thread::spawn(move || c.close(None)));
                 std::thread::sleep(Duration::from_millis(50));
             }
-            "close" => return ret(client.close(None)),
+            "close" => return ret(pump(env, client, wire, || client.close(None))),
+            "advance" => {
+                let by = arg(0).as_u64().unwrap();
+                wire.clock.fetch_add(by, Ordering::Relaxed);
+                client.__advance(Duration::from_millis(by));
+            }
+            "startHeartbeat" => {
+                let interval = arg(1)["intervalMs"].as_u64().map(Duration::from_millis);
+                *env.heartbeat.lock().unwrap() = Some(client.start_heartbeat(&text(&arg(0)), interval));
+            }
+            "heartbeat.tick" => env.heartbeat.lock().unwrap().as_ref().unwrap().tick(),
+            "heartbeat.stop" => env.heartbeat.lock().unwrap().as_ref().unwrap().stop(),
             "awaitClose" => return ret(env.closing.lock().unwrap().take().unwrap().join().unwrap()),
             "withScope" if !args.is_empty() => {}
             "withScope" => return Ok(from_flow(client.with_scope_async(run(env, nested(step))).await?)),
@@ -360,7 +486,10 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
                 }
             }
             "startSpan" => {
-                return Ok(from_flow(client.start_span_async(&text(&arg(0)), run(env, nested(step))).await?));
+                let attributes = data(&arg(1).get("attributes").cloned().unwrap_or(json!({})));
+                let name = text(&arg(0));
+                let span = client.start_span_async_with(&name, attributes, run(env, nested(step)));
+                return Ok(from_flow(span.await?));
             }
             "hostFetch" => {
                 let url = text(&arg(0));
@@ -389,15 +518,45 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
             "checkIn" => {
                 let status = match arg(1) {
                     Value::Int(n) => i32::try_from(n).map_or(CheckIn::Fail, CheckIn::from),
+                    Value::Float(_) => CheckIn::Fail,
                     s if s == "start" => CheckIn::Start,
                     s if s == "fail" => CheckIn::Fail,
                     _ => CheckIn::Ok,
                 };
-                client.check_in(&text(&arg(0)), status, None);
-                client.flush(Some(Duration::from_secs(3)));
+                let given = arg(2);
+                let mut options = CheckInOptions::new();
+                if let Some(run) = given["runId"].as_str() {
+                    options = options.run_id(run);
+                }
+                if let Some(output) = given["output"].as_str() {
+                    options = options.output(output);
+                }
+                if let Some(config) = given.get("monitor") {
+                    let mut monitor = match config["schedule"].as_str() {
+                        Some(cron) => Monitor::schedule(cron),
+                        None => Monitor::interval(Duration::from_secs(config["interval_seconds"].as_u64().unwrap())),
+                    };
+                    if let Some(name) = config["name"].as_str() {
+                        monitor = monitor.name(name);
+                    }
+                    if let Some(timezone) = config["timezone"].as_str() {
+                        monitor = monitor.timezone(timezone);
+                    }
+                    if let Some(grace) = config["grace"].as_u64() {
+                        monitor = monitor.grace(grace as u32);
+                    }
+                    options = options.monitor(monitor);
+                }
+                client.check_in_with(&text(&arg(0)), status, &options);
             }
-            level @ ("logger.info" | "logger.warn" | "logger.error") => {
+            level @ ("logger.debug" | "logger.info" | "logger.warn" | "logger.error") => {
                 let attrs = arg(1);
+                let level = match level {
+                    "logger.debug" => Level::Debug,
+                    "logger.info" => Level::Info,
+                    "logger.warn" => Level::Warn,
+                    _ => Level::Error,
+                };
                 if let Some(exception) = attrs.get("exception") {
                     let err = error_arg(exception);
                     let message = text(&arg(0));
@@ -405,13 +564,12 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
                     tracing::subscriber::with_default(subscriber, || {
                         tracing::error!(exception = &err as &dyn std::error::Error, "{message}");
                     });
+                } else if arg(0).as_str().is_some_and(|m| m.starts_with("error(")) {
+                    client.log_error(level, &error_arg(&arg(0)), data(&attrs));
+                } else if wire.chatty.load(Ordering::Relaxed) {
+                    wire.hooked(level, &text(&arg(0)));
                 } else {
-                    let level = match level {
-                        "logger.info" => Level::Info,
-                        "logger.warn" => Level::Warn,
-                        _ => Level::Error,
-                    };
-                    client.log(level, &text(&arg(0)), data(&attrs));
+                    client.log(level, data(&arg(0)), data(&attrs));
                 }
             }
             verb @ ("request" | "requestThatThrows") => {
@@ -490,11 +648,20 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
     let given = &case["options"];
     let logged = wire.clone();
     let mut o = Options::new()
-        .key("tsl_sk_test")
+        .key(KEY)
         .host("http://ingest.test")
         .flush_interval_ms(60_000)
         .transport(transport(wire.clone()))
         .logger(move |level, _message: &str| logged.logged.lock().unwrap().push(level));
+    let level = |name: &str| match name {
+        "off" => None,
+        "trace" => Some(Level::Trace),
+        "debug" => Some(Level::Debug),
+        "warn" => Some(Level::Warn),
+        "error" => Some(Level::Error),
+        _ => Some(Level::Info),
+    };
+    let strings = |value: &Value| -> Vec<String> { value.as_array().into_iter().flatten().map(text).collect() };
     if script {
         *wire.script.lock().unwrap() = case["respond"].as_array().cloned().unwrap_or_default();
         if !case["config"].is_null() || !case["configStatus"].is_null() {
@@ -517,6 +684,46 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
             "tracesSampleRate" => o.traces_sample_rate(value.as_f64().unwrap()),
             "eventSampleRate" => o.event_sample_rate(value.as_f64().unwrap()),
             "shutdownTimeoutMs" => o.shutdown_timeout_ms(value.as_u64().unwrap()),
+            "redactValues" => o.redact_values(strings(value)),
+            "redactEnvValues" => o.redact_env_values(value.as_bool().unwrap()),
+            "requestHeaders" => o.request_headers(strings(value)),
+            "logLevel" => o.log_level(level(&string())),
+            "maxLogsPerSecond" => o.max_logs_per_second(value.as_u64().unwrap() as u32),
+            "maxQueueSize" => o.max_queue_size(value.as_u64().unwrap() as usize),
+            "heartbeats" => o.heartbeats(value.as_bool().unwrap()),
+            "$env" => o,
+            "hooks" if value == "addSecret" => {
+                let secret = "paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc";
+                o.before_track(move |mut event: Value| {
+                    event["payload"]["note"] = json!(secret);
+                    Some(event)
+                })
+                .before_send(move |mut error: Value| {
+                    error["exceptions"][0]["value"] = json!(secret);
+                    Some(error)
+                })
+            }
+            "hooks" if value == "reentrant" => {
+                let (tracked, sent) = (wire.clone(), wire.clone());
+                let reenter = |wire: &Wire| {
+                    let Some(client) = wire.client.get() else { return };
+                    client.track("from a hook", ());
+                    client.capture_message("from a hook", Level::Error);
+                    assert!(!client.flush(None), "a flush made from a hook answers false at once");
+                };
+                o.before_track(move |event: Value| {
+                    reenter(&tracked);
+                    Some(event)
+                })
+                .before_send(move |error: Value| {
+                    reenter(&sent);
+                    Some(error)
+                })
+            }
+            "logger" if value == "hooked" => {
+                let hooked = wire.clone();
+                o.logger(move |level, message: &str| hooked.hooked(level, message))
+            }
             "tracePropagationTargets" => o.trace_propagation_targets(value.as_array().unwrap().iter().map(text)),
             "ignoreErrors" => o.ignore_errors([""]),
             "redactedKeys" => o.redacted_keys([""]),
@@ -541,8 +748,12 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
             "logger" => o.logger(|_, _: &str| panic!("logger throws")),
             "transport" => o.transport(|_| panic!("transport throws")),
             "onError" => o,
-            "$runtime" if value == "unreachableHost" => {
+            "$runtime" if value == "unreachableHost" || value == "unresolvableHost" => {
                 wire.unreachable.store(true, Ordering::Relaxed);
+                o
+            }
+            "$runtime" if value == "chattyHttp" => {
+                wire.chatty.store(true, Ordering::Relaxed);
                 o
             }
             other => return Err(format!("the runner has no option {other:?}")),
@@ -551,16 +762,34 @@ fn options(case: &Value, wire: &Arc<Wire>, script: bool) -> Result<Options, Stri
     Ok(o)
 }
 
-async fn run_case(case: &Value) -> Result<(), String> {
+/// The steps a scenario cannot run in the test's own process: they end it.
+fn ends_the_process(case: &Value) -> bool {
+    case["steps"].as_array().into_iter().flatten().any(|step| step["do"] == "signal" || step["do"] == "crash")
+}
+
+async fn run_case(case: &Value, pumped: bool) -> Result<(), String> {
     if case["options"].is_string() {
         return Err("options must be an object".into());
     }
+    let mut case = case.clone();
+    expand(&mut case);
+    let case = &case;
+    if ends_the_process(case) {
+        return in_a_child(case);
+    }
     let names: Vec<String> =
         case["clients"].as_array().map_or_else(|| vec!["default".into()], |a| a.iter().map(text).collect());
+    let vars: Vec<(String, String)> =
+        case["options"]["$env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect();
+    for (name, value) in &vars {
+        // SAFETY: one case runs at a time, and nothing else in this test binary reads the environment meanwhile.
+        unsafe { std::env::set_var(name, value) };
+    }
     let mut clients = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let wire = Arc::new(Wire::default());
         let client = Client::new(options(case, &wire, i == 0)?);
+        let _ = wire.client.set(client.clone());
         let initial = &case["options"]["initialScope"];
         if let Some(user) = initial["userId"].as_str() {
             client.set_user(Some(user));
@@ -573,15 +802,100 @@ async fn run_case(case: &Value) -> Result<(), String> {
         }
         clients.push((name.clone(), client, wire));
     }
-    let env = Env { clients, closing: Arc::default() };
+    for (name, _) in &vars {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(name) };
+    }
+    SIDE_EFFECTS.store(0, Ordering::Relaxed);
+    let env = Env { clients, closing: Arc::default(), heartbeat: Arc::default(), pumped };
     match run(&env, case["steps"].as_array().map_or(&[], Vec::as_slice)).await? {
         Flow::Throw(m) => return Err(format!("a step threw {m:?}")),
         Flow::Value(_) | Flow::Done => {}
     }
-    for (_, client, _) in &env.clients {
-        client.flush(Some(Duration::from_secs(3)));
+    for (_, client, wire) in &env.clients {
+        pump(&env, client, wire, || client.flush(Some(Duration::from_secs(3))));
     }
-    check(&env, &case["expect"])
+    check(&env, &case["expect"], pumped)
+}
+
+/// A scenario that ends its process runs in one of its own: this test binary again, as
+/// [`child`], sending to a local stand-in for ingest that this process reads afterwards.
+fn in_a_child(case: &Value) -> Result<(), String> {
+    if !cfg!(unix) && case["steps"].as_array().into_iter().flatten().any(|step| step["do"] == "signal") {
+        eprintln!("not on this platform: {} (signals are flushed on Unix only)", case["name"]);
+        return Ok(());
+    }
+    let stub = common::Stub::start(common::Mode::Accept);
+    let status = std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["--exact", "child", "--nocapture", "--test-threads=1"])
+        .env("TASALIO_FIXTURE_CHILD", case.to_string())
+        .env("TASALIO_FIXTURE_HOST", &stub.url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let code = std::os::unix::process::ExitStatusExt::signal(&status).map(|signal| 128 + signal).or(status.code());
+    #[cfg(not(unix))]
+    let code = status.code();
+    let wire = Arc::new(Wire::default());
+    for (line, body) in stub.seen.lock().unwrap().iter() {
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+        wire.requests.lock().unwrap().push((path, String::new(), body.parse().unwrap_or(Value::Null)));
+        wire.raw.lock().unwrap().push((body.clone(), None));
+    }
+    let expect = &case["expect"];
+    if let Some(want) = expect["exitCode"].as_i64()
+        && code != Some(want as i32)
+    {
+        return Err(format!("the process ended with {code:?}, want {want}"));
+    }
+    let client = Client::new(Options::new().enabled(false));
+    let env = Env {
+        clients: vec![("default".into(), client, wire)],
+        closing: Arc::default(),
+        heartbeat: Arc::default(),
+        pumped: false,
+    };
+    check(&env, expect, false)
+}
+
+/// The other end of [`in_a_child`]: the scenario's steps on the global client, as an app runs.
+#[test]
+fn child() {
+    let (Ok(case), Ok(host)) = (std::env::var("TASALIO_FIXTURE_CHILD"), std::env::var("TASALIO_FIXTURE_HOST")) else {
+        return;
+    };
+    let case: Value = case.parse().unwrap();
+    let guard = tasalio::init(Options::new().key(KEY).host(host).flush_interval_ms(60_000).flush_at(100_000));
+    let env = Env {
+        clients: vec![("default".into(), guard.0.clone(), Arc::new(Wire::default()))],
+        closing: Arc::default(),
+        heartbeat: Arc::default(),
+        pumped: false,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for step in case["steps"].as_array().unwrap() {
+        match step["do"].as_str().unwrap() {
+            "signal" => {
+                #[cfg(unix)]
+                {
+                    unsafe extern "C" {
+                        fn raise(signal: i32) -> i32;
+                    }
+                    assert_eq!(step["args"][0], "SIGTERM");
+                    // SAFETY: raises SIGTERM in this process, which is what the scenario asks for.
+                    unsafe { raise(15) };
+                    std::thread::sleep(Duration::from_secs(10));
+                }
+                std::process::exit(1);
+            }
+            "crash" => panic!("{}", text(&step["args"][0])),
+            _ => {
+                runtime.block_on(run(&env, std::slice::from_ref(step))).unwrap();
+            }
+        }
+    }
 }
 
 fn flatten_attributes(list: &Value) -> Value {
@@ -602,14 +916,26 @@ fn flatten_attributes(list: &Value) -> Value {
     Value::Object(out)
 }
 
-fn items(wire: &Wire, endpoint: &str, field: &str) -> Vec<Value> {
+/// The items sent to `endpoint`, each with its place in the order they were sent.
+fn items(wire: &Wire, endpoint: &str, field: &str) -> Vec<(usize, Value)> {
     let mut out = Vec::new();
-    for (path, query, body) in wire.requests.lock().unwrap().iter() {
-        if endpoint == "checkIn" {
+    let raw = wire.raw.lock().unwrap();
+    for (at, (path, query, body)) in wire.requests.lock().unwrap().iter().enumerate() {
+        let mut push = |item: Value| out.push((at * 100_000 + out.len(), item));
+        if endpoint == "ping" {
             if let Some(rest) = path.strip_prefix("/v1/check-ins/") {
                 let (token, signal) = rest.split_once('/').unwrap_or((rest, ""));
                 let rid = query.strip_prefix("rid=").unwrap_or("");
-                out.push(json!({ "token": token, "signal": signal, "rid": rid, "body": body }));
+                let authorization = raw.get(at).and_then(|r| r.1.clone());
+                push(
+                    json!({ "token": token, "signal": signal, "rid": rid, "body": body, "authorization": authorization }),
+                );
+            }
+            continue;
+        }
+        if endpoint == "checkIn" {
+            if path == "/v1/check-ins" {
+                push(body.clone());
             }
             continue;
         }
@@ -627,7 +953,7 @@ fn items(wire: &Wire, endpoint: &str, field: &str) -> Vec<Value> {
                 } else {
                     "batch"
                 };
-                out.extend(body[key].as_array().cloned().unwrap_or_default());
+                body[key].as_array().cloned().unwrap_or_default().into_iter().for_each(&mut push);
                 continue;
             }
         };
@@ -641,7 +967,7 @@ fn items(wire: &Wire, endpoint: &str, field: &str) -> Vec<Value> {
                     if let Some(body) = record["body"]["stringValue"].as_str() {
                         record["body"] = json!(body);
                     }
-                    out.push(record);
+                    push(record);
                 }
             }
         }
@@ -659,36 +985,61 @@ fn empty(v: Option<&Value>) -> bool {
     }
 }
 
-fn matches(want: &Value, got: Option<&Value>) -> bool {
+type Labels = HashMap<String, Value>;
+
+fn matches(want: &Value, got: Option<&Value>, labels: &Labels) -> bool {
     match want {
         Value::Null => empty(got),
         Value::String(s) if s == "any" => !empty(got),
         Value::Object(w) if w.len() == 1 && w.contains_key("contains") => {
             got.and_then(Value::as_str).is_some_and(|g| g.contains(w["contains"].as_str().unwrap()))
         }
-        Value::Object(w) => w.iter().all(|(k, v)| matches(v, got.and_then(|g| g.get(k)))),
-        Value::Array(w) => {
-            got.and_then(Value::as_array).is_some_and(|g| w.iter().enumerate().all(|(i, v)| matches(v, g.get(i))))
+        Value::Object(w) if w.len() == 1 && w.contains_key("pattern") => {
+            let pattern = regex_lite::Regex::new(w["pattern"].as_str().unwrap()).unwrap();
+            got.and_then(Value::as_str).is_some_and(|g| pattern.is_match(g))
         }
+        Value::Object(w) if w.len() == 1 && w.contains_key("equals") => {
+            labels.get(w["equals"].as_str().unwrap()).is_some_and(|label| got == Some(label))
+        }
+        // Header names compare without case: HTTP/2 and the `http` crate hand them over in lowercase.
+        Value::Object(w) => w.iter().all(|(k, v)| {
+            let object = got.and_then(Value::as_object);
+            let found = object.and_then(|o| {
+                o.get(k).or_else(|| o.iter().find(|(name, _)| name.eq_ignore_ascii_case(k)).map(|e| e.1))
+            });
+            matches(v, found, labels)
+        }),
+        Value::Array(w) => got
+            .and_then(Value::as_array)
+            .is_some_and(|g| w.iter().enumerate().all(|(i, v)| matches(v, g.get(i), labels))),
         Value::Int(_) | Value::Float(_) => got.and_then(Value::as_f64) == want.as_f64(),
         other => got == Some(other),
     }
 }
 
-fn check(env: &Env, expect: &Value) -> Result<(), String> {
-    let mut labels: HashMap<String, Value> = HashMap::new();
+/// Where an expectation looks: the items of an endpoint, the check-ins by handle, or the token pings.
+fn target(entry: &Value) -> (&str, &str) {
+    if entry.get("checkIn").is_some() {
+        ("checkIn", "checkIn")
+    } else if entry.get("ping").is_some() {
+        ("ping", "ping")
+    } else {
+        (entry["endpoint"].as_str().unwrap(), if entry.get("identify").is_some() { "identify" } else { "item" })
+    }
+}
+
+fn check(env: &Env, expect: &Value, ordered: bool) -> Result<(), String> {
+    let mut labels: Labels = HashMap::new();
     let wire_of = |e: &Value| env.pick(e["client"].as_str()).2.clone();
     let (_, _, default) = env.pick(None);
+    let mut after = 0;
     for entry in expect["sent"].as_array().into_iter().flatten() {
         let wire = wire_of(entry);
-        let (endpoint, field) = if entry.get("checkIn").is_some() {
-            ("checkIn", "checkIn")
-        } else {
-            (entry["endpoint"].as_str().unwrap(), if entry.get("identify").is_some() { "identify" } else { "item" })
-        };
+        let (endpoint, field) = target(entry);
         let candidates = items(&wire, endpoint, field);
-        let found = candidates.iter().find(|c| {
-            matches(&entry[field], Some(c))
+        let found = candidates.iter().find(|(at, c)| {
+            (!ordered || *at >= after)
+                && matches(&entry[field], Some(c), &labels)
                 && entry["same"]
                     .as_object()
                     .into_iter()
@@ -712,18 +1063,58 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
                     keys.len() as u64 <= m["max"].as_u64().unwrap()
                 })
         });
-        let Some(found) = found else { return Err(format!("not sent: {entry}\n  sent: {}", Value::Array(candidates))) };
+        let Some((at, found)) = found else {
+            let sent: Vec<Value> = candidates.into_iter().map(|(_, c)| c).collect();
+            let sent = Value::Array(sent).to_string();
+            return Err(format!("not sent: {entry}\n  sent: {}", &sent[..sent.len().min(2000)]));
+        };
+        after = at + 1;
         for (f, l) in entry["capture"].as_object().into_iter().flatten() {
             labels.insert(l.as_str().unwrap().to_owned(), found[f.as_str()].clone());
         }
     }
     for entry in expect["notSent"].as_array().into_iter().flatten() {
-        let field = if entry.get("identify").is_some() { "identify" } else { "item" };
-        if items(&wire_of(entry), entry["endpoint"].as_str().unwrap(), field)
-            .iter()
-            .any(|c| matches(&entry[field], Some(c)))
-        {
+        let (endpoint, field) = target(entry);
+        if items(&wire_of(entry), endpoint, field).iter().any(|(_, c)| matches(&entry[field], Some(c), &labels)) {
             return Err(format!("sent but should not be: {entry}"));
+        }
+    }
+    for secret in expect["neverSent"].as_array().into_iter().flatten() {
+        let secret = secret.as_str().unwrap();
+        for (_, _, wire) in &env.clients {
+            if let Some((body, _)) = wire.raw.lock().unwrap().iter().find(|(body, _)| body.contains(secret)) {
+                return Err(format!("{secret:?} was sent: {}", &body[..body.len().min(600)]));
+            }
+        }
+    }
+    if expect["strictJson"] == true {
+        for (body, _) in default.raw.lock().unwrap().iter().filter(|(body, _)| body.starts_with('{')) {
+            let strict = body.parse::<Value>().is_ok() && !body.contains("NaN") && !body.contains("Infinity");
+            if !strict {
+                return Err(format!("a body is not strict JSON: {}", &body[..body.len().min(300)]));
+            }
+        }
+    }
+    if let Some(want) = expect["sideEffects"].as_u64() {
+        let ran = SIDE_EFFECTS.load(Ordering::Relaxed) as u64;
+        if ran != want {
+            return Err(format!("{ran} side effects ran, want {want}"));
+        }
+    }
+    for (endpoint, want) in expect["itemCount"].as_object().into_iter().flatten() {
+        let count = items(default, endpoint, "item").len() as u64;
+        if Some(count) != want.as_u64() {
+            return Err(format!("{count} items to {endpoint}, want {want}"));
+        }
+    }
+    if let Some(want) = expect["first"].as_str() {
+        let carries = |b: &Value| {
+            ["batch", "identify", "errors", "resourceLogs", "resourceSpans"].iter().any(|k| !empty(b.get(k)))
+        };
+        let requests = default.requests.lock().unwrap();
+        let first = requests.iter().find(|(_, _, b)| carries(b)).map(|(p, ..)| p.as_str());
+        if first != Some(want) {
+            return Err(format!("the first request with a record went to {first:?}, want {want}"));
         }
     }
     for (endpoint, want) in expect["requests"].as_object().into_iter().flatten() {
@@ -736,6 +1127,7 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
                 p == endpoint
                     && (endpoint.starts_with("/v1/logs")
                         || endpoint.starts_with("/v1/traces")
+                        || endpoint.starts_with("/v1/check-ins")
                         || !empty(b.get("batch"))
                         || !empty(b.get("identify"))
                         || !empty(b.get("errors")))
@@ -748,7 +1140,7 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
     for (message, want) in expect["errorCount"].as_object().into_iter().flatten() {
         let count = items(default, "/v1/errors", "item")
             .iter()
-            .filter(|e| e["exceptions"][0]["value"] == message.as_str())
+            .filter(|(_, e)| e["exceptions"][0]["value"] == message.as_str())
             .count();
         if count as u64 != want.as_u64().unwrap() {
             return Err(format!("{count} errors {message:?}, want {want}"));
@@ -764,9 +1156,13 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
     for want in expect["report"].as_array().into_iter().flatten() {
         let same = |d: &&Value| d["reason"] == want["reason"] && d["category"] == want["category"];
         let total: u64 = discarded.iter().filter(same).map(|d| d["quantity"].as_u64().unwrap()).sum();
-        if !discarded.iter().filter(same).any(|d| d["quantity"] == want["quantity"])
-            && Some(total) != want["quantity"].as_u64()
-        {
+        let counted = match want["quantity"].as_u64() {
+            Some(quantity) => {
+                total == quantity || discarded.iter().filter(same).any(|d| d["quantity"] == want["quantity"])
+            }
+            None => total > 0,
+        };
+        if !counted {
             return Err(format!("report {want} missing; reported {}", Value::Array(discarded.clone())));
         }
     }
@@ -804,7 +1200,7 @@ fn check(env: &Env, expect: &Value) -> Result<(), String> {
             want["url"] == url.as_str()
                 && want["headers"].as_object().into_iter().flatten().all(|(name, pattern)| {
                     let got = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| json!(v));
-                    matches(pattern, got.as_ref())
+                    matches(pattern, got.as_ref(), &labels)
                 })
         });
         if !found {
@@ -822,7 +1218,7 @@ fn fixtures() {
     let skipped = manifest["skipped"].as_object().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let (mut passed, mut failed, mut seen) = (0, Vec::new(), Vec::new());
-    for file in ["scenarios", "otlp", "heartbeats", "config", "hostile"] {
+    for file in ["scenarios", "otlp", "heartbeats", "config", "hostile", "redaction"] {
         let fixture: Value = std::fs::read_to_string(format!("spec/fixtures/{file}.json")).unwrap().parse().unwrap();
         let cases = fixture.get("scenarios").or(fixture.get("cases")).unwrap().as_array().unwrap();
         for case in cases {
@@ -839,7 +1235,7 @@ fn fixtures() {
                 eprintln!("running {name}");
             }
             let started = Instant::now();
-            let result = runtime.block_on(run_case(case));
+            let result = runtime.block_on(run_case(case, file == "heartbeats"));
             if started.elapsed() > Duration::from_secs(1) {
                 eprintln!("slow: {name} took {:?}", started.elapsed());
             }

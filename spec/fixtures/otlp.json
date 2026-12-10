@@ -5,7 +5,8 @@
     "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
     "items": "For /v1/logs an `item` is one log record and for /v1/traces one span, with `resource` and `attributes` flattened to plain {key: value} maps and ids as lowercase hex. `resource` is the resource of the record's batch.",
     "steps": "`logger.<level>` calls the SDK's built-in logger, or the language logger the SDK hooks. `startSpan` takes nested `steps`. `request` runs nested steps inside a framework request with the given method, route, path, headers and status.",
-    "sampling": "`options.tracesSampleRate` 0 means every root is sampled out."
+    "sampling": "`options.tracesSampleRate` 0 means every root is sampled out.",
+    "runtime": "`options.$runtime: chattyHttp` makes the runtime's own HTTP client write a debug line through the language logger the SDK hooks for every request it makes, the SDK's own included. `options.logger: hooked` sends the SDK's own messages to that same logger."
   },
   "scenarios": [
     {
@@ -554,6 +555,290 @@
             }
           }
         ]
+      }
+    },
+    {
+      "name": "logLevel drops lines below it, info by default",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.debug",
+          "args": [
+            "hidden"
+          ]
+        },
+        {
+          "do": "logger.info",
+          "args": [
+            "shown"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "shown"
+            }
+          }
+        ],
+        "notSent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "hidden"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "logLevel off sends no logs and keeps errors",
+      "capability": "otlp",
+      "options": {
+        "logLevel": "off"
+      },
+      "steps": [
+        {
+          "do": "logger.error",
+          "args": [
+            "failed"
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/logs": 0,
+          "/v1/errors": 1
+        }
+      }
+    },
+    {
+      "name": "maxLogsPerSecond drops the newest and counts them",
+      "capability": "otlp",
+      "options": {
+        "maxLogsPerSecond": 10
+      },
+      "steps": [
+        {
+          "do": "repeat",
+          "args": [
+            300
+          ],
+          "steps": [
+            {
+              "do": "logger.info",
+              "args": [
+                "flood"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "flood"
+            }
+          }
+        ],
+        "report": [
+          {
+            "reason": "ratelimit",
+            "category": "log"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a map as the message becomes scrubbed attributes",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.info",
+          "args": [
+            {
+              "password": "hunter2",
+              "a": 1
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "attributes": {
+                "password": "[Filtered]",
+                "a": 1
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "hunter2",
+          "[object Object]"
+        ]
+      }
+    },
+    {
+      "name": "an error as the message is its type and message, with exception attributes",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.error",
+          "args": [
+            "error(db down)"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_.:\\\\]*: db down$"
+              },
+              "attributes": {
+                "exception.message": "db down",
+                "exception.type": "any"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an attribute of 1,500 bytes arrives whole",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.info",
+          "args": [
+            "x",
+            {
+              "note": "repeat(a,1500)"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "attributes": {
+                "note": {
+                  "pattern": "^a{1500}$"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "logs never evict queued events",
+      "capability": "otlp",
+      "options": {
+        "maxQueueSize": 1000
+      },
+      "steps": [
+        {
+          "do": "repeat",
+          "args": [
+            1000
+          ],
+          "steps": [
+            {
+              "do": "track",
+              "args": [
+                "kept"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "repeat",
+          "args": [
+            5000
+          ],
+          "steps": [
+            {
+              "do": "logger.info",
+              "args": [
+                "noise"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "itemCount": {
+          "/v1/batch": 1000
+        }
+      }
+    },
+    {
+      "name": "the SDK's own sending never comes back as log records",
+      "capability": "otlp",
+      "options": {
+        "logLevel": "debug",
+        "logger": "hooked",
+        "$runtime": "chattyHttp"
+      },
+      "steps": [
+        {
+          "do": "logger.info",
+          "args": [
+            "one"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/logs": 1
+        }
       }
     }
   ]

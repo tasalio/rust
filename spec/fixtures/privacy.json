@@ -4,7 +4,11 @@
     "$notes": {
         "headers": "`in` is an incoming request's headers; `out` is what the SDK sends with `sendDefaultPii` and `redactedKeys` as given. Header names compare case-insensitively.",
         "path": "A request path with no known route: `out` is what `url.path` and the error's request path carry.",
-        "url": "A span or breadcrumb URL, or a referer: `out` is what is sent."
+        "url": "A span or breadcrumb URL, or a referer: `out` is what is sent.",
+        "text": "Any string the SDK sends (SPEC section 19.3): `out` is what is sent for `in`, after `redactValues` as given and the value patterns of contracts/redact-patterns.json. The result is the same wherever the string appears: an exception message, a log body, a breadcrumb, a property value, a span name.",
+        "page": "A page URL in a client SDK: `out` is what the event carries as its page URL.",
+        "screen": "Mobile SDKs only. A screen name or a deep link: `out` is what `$screen_name` or `$url` carries.",
+        "key": "A key under `redactedKeys` as given: `filtered` says whether its value becomes `[Filtered]`. An entry written `/…/i` is a pattern; any other entry is words, matched as SPEC section 19.2 says."
     },
     "cases": [
         {
@@ -259,6 +263,346 @@
             "kind": "url",
             "in": "/api/orders/981?expand=items",
             "out": "/api/orders/*"
+        },
+        {
+            "name": "text: a Stripe secret key in an exception message",
+            "capability": "common",
+            "kind": "text",
+            "in": "charge failed for xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+            "out": "charge failed for [Filtered]"
+        },
+        {
+            "name": "text: our own secret key",
+            "capability": "common",
+            "kind": "text",
+            "in": "bad key tsl_sk_8f3a9c2e1b7d4f60",
+            "out": "bad key [Filtered]"
+        },
+        {
+            "name": "text: a bearer token keeps its scheme",
+            "capability": "common",
+            "kind": "text",
+            "in": "sent Authorization: Bearer abcDEF123456ghiJKL to upstream",
+            "out": "sent Authorization: Bearer [Filtered] to upstream"
+        },
+        {
+            "name": "text: basic credentials",
+            "capability": "common",
+            "kind": "text",
+            "in": "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "out": "Authorization: Basic [Filtered]"
+        },
+        {
+            "name": "text: prose about bearer auth stays",
+            "capability": "common",
+            "kind": "text",
+            "in": "Bearer authentication required",
+            "out": "Bearer authentication required"
+        },
+        {
+            "name": "text: a JWT",
+            "capability": "common",
+            "kind": "text",
+            "in": "session eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U rejected",
+            "out": "session [Filtered] rejected"
+        },
+        {
+            "name": "text: a JWT cut before its signature",
+            "capability": "common",
+            "kind": "text",
+            "in": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0",
+            "out": "jwt [Filtered]"
+        },
+        {
+            "name": "text: a connection string loses its userinfo",
+            "capability": "common",
+            "kind": "text",
+            "in": "could not connect to postgres://app:s3cr3t@db.internal:5432/main",
+            "out": "could not connect to postgres://[Filtered]@db.internal:5432/main"
+        },
+        {
+            "name": "text: signed URL parameters",
+            "capability": "common",
+            "kind": "text",
+            "in": "GET https://b.s3.amazonaws.com/k.pdf?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F2026&X-Amz-Signature=9a8b7c6d&response-content-type=pdf failed",
+            "out": "GET https://b.s3.amazonaws.com/k.pdf?X-Amz-Credential=[Filtered]&X-Amz-Signature=[Filtered]&response-content-type=pdf failed"
+        },
+        {
+            "name": "text: an api_key query parameter",
+            "capability": "common",
+            "kind": "text",
+            "in": "fetch /v1/geo?q=amsterdam&api_key=AbC123xyz failed",
+            "out": "fetch /v1/geo?q=amsterdam&api_key=[Filtered] failed"
+        },
+        {
+            "name": "text: an OAuth code",
+            "capability": "common",
+            "kind": "text",
+            "in": "callback /oauth/callback?code=4%2F0AfJohX&state=xyz",
+            "out": "callback /oauth/callback?code=[Filtered]&state=xyz"
+        },
+        {
+            "name": "text: an assigned password in a log line",
+            "capability": "common",
+            "kind": "text",
+            "in": "login failed password=hunter2 user=dana",
+            "out": "login failed password=[Filtered] user=dana"
+        },
+        {
+            "name": "text: a hard-coded key in a source line",
+            "capability": "common",
+            "kind": "text",
+            "in": "    STRIPE_API_KEY = \"sk_test_abcdefghij12\"",
+            "out": "    STRIPE_API_KEY = \"[Filtered]\""
+        },
+        {
+            "name": "text: a JSON string holding a secret",
+            "capability": "common",
+            "kind": "text",
+            "in": "{\"client_secret\": \"cs_9f8e7d6c5b\", \"plan\": \"pro\"}",
+            "out": "{\"client_secret\": \"[Filtered]\", \"plan\": \"pro\"}"
+        },
+        {
+            "name": "text: AWS access key id",
+            "capability": "common",
+            "kind": "text",
+            "in": "assumed AKIAIOSFODNN7EXAMPLE",
+            "out": "assumed [Filtered]"
+        },
+        {
+            "name": "text: GitHub token",
+            "capability": "common",
+            "kind": "text",
+            "in": "push with ghp_1234567890abcdefghijABCDEFGHIJ123456",
+            "out": "push with [Filtered]"
+        },
+        {
+            "name": "text: a PEM private key",
+            "capability": "common",
+            "kind": "text",
+            "in": "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA7\n-----END RSA PRIVATE KEY----- loaded",
+            "out": "key: [Filtered] loaded"
+        },
+        {
+            "name": "text: a PEM private key cut short",
+            "capability": "common",
+            "kind": "text",
+            "in": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            "out": "[Filtered]"
+        },
+        {
+            "name": "text: a card number that passes Luhn",
+            "capability": "common",
+            "kind": "text",
+            "in": "card 4242 4242 4242 4242 declined",
+            "out": "card [Filtered] declined"
+        },
+        {
+            "name": "text: a card number without separators",
+            "capability": "common",
+            "kind": "text",
+            "in": "pan=5555555555554444",
+            "out": "pan=[Filtered]"
+        },
+        {
+            "name": "text: 16 digits that fail Luhn stay",
+            "capability": "common",
+            "kind": "text",
+            "in": "order 4242424242424241 shipped",
+            "out": "order 4242424242424241 shipped"
+        },
+        {
+            "name": "text: a millisecond timestamp stays",
+            "capability": "common",
+            "kind": "text",
+            "in": "at 1765370000000 retry",
+            "out": "at 1765370000000 retry"
+        },
+        {
+            "name": "text: a decimal stays",
+            "capability": "common",
+            "kind": "text",
+            "in": "ratio 0.4242424242424242",
+            "out": "ratio 0.4242424242424242"
+        },
+        {
+            "name": "text: an IBAN",
+            "capability": "common",
+            "kind": "text",
+            "in": "refund to NL91ABNA0417164300 queued",
+            "out": "refund to [Filtered] queued"
+        },
+        {
+            "name": "text: a spaced IBAN",
+            "capability": "common",
+            "kind": "text",
+            "in": "refund to NL91 ABNA 0417 1643 00 queued",
+            "out": "refund to [Filtered] queued"
+        },
+        {
+            "name": "text: a uuid stays",
+            "capability": "common",
+            "kind": "text",
+            "in": "user 3f2504e0-4f89-11d3-9a0c-0305e82c3301 not found",
+            "out": "user 3f2504e0-4f89-11d3-9a0c-0305e82c3301 not found"
+        },
+        {
+            "name": "text: words about secrets stay",
+            "capability": "common",
+            "kind": "text",
+            "in": "the token expired; author=dana; cache_key=users:42",
+            "out": "the token expired; author=dana; cache_key=users:42"
+        },
+        {
+            "name": "text: already filtered stays the same",
+            "capability": "common",
+            "kind": "text",
+            "in": "password=[Filtered]",
+            "out": "password=[Filtered]"
+        },
+        {
+            "name": "text: redactValues removes a literal anywhere",
+            "capability": "common",
+            "kind": "text",
+            "redactValues": [
+                "Tr0ub4dor&3-corp"
+            ],
+            "in": "bind failed for svc:Tr0ub4dor&3-corp@ldap",
+            "out": "bind failed for svc:[Filtered]@ldap"
+        },
+        {
+            "name": "page: a reset token segment goes",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://app.example.com/reset-password/7f3a9c2e1b7d4f6088aa?email=dana%40example.com#form",
+            "out": "https://app.example.com/reset-password/*"
+        },
+        {
+            "name": "page: short numeric ids stay",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://app.example.com/users/42/invoices/48213",
+            "out": "https://app.example.com/users/42/invoices/48213"
+        },
+        {
+            "name": "page: an email in the path goes",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://app.example.com/invite/dana@example.com",
+            "out": "https://app.example.com/invite/*"
+        },
+        {
+            "name": "page: a magic link token goes",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://app.example.com/auth/magic/q9XcT2vLm8RbW4ZkPa7d",
+            "out": "https://app.example.com/auth/magic/*"
+        },
+        {
+            "name": "page: a hex-only segment goes",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://app.example.com/share/deadbeefcafebabe",
+            "out": "https://app.example.com/share/*"
+        },
+        {
+            "name": "page: a long slug stays",
+            "capability": "browser",
+            "kind": "page",
+            "in": "https://blog.example.com/how-we-reduced-our-build-times",
+            "out": "https://blog.example.com/how-we-reduced-our-build-times"
+        },
+        {
+            "name": "screen: a route name is reduced like a page path",
+            "capability": "browser",
+            "kind": "screen",
+            "in": "/orders/9f8e7d6c5b4a39281706?ref=mail",
+            "out": "/orders/*"
+        },
+        {
+            "name": "screen: a route with a short id keeps it",
+            "capability": "browser",
+            "kind": "screen",
+            "in": "/orders/48213",
+            "out": "/orders/48213"
+        },
+        {
+            "name": "screen: a deep link loses its token and query",
+            "capability": "browser",
+            "kind": "screen",
+            "in": "myapp://login/magic/7f3a9c2e1b7d4f6088aa?token=abc&utm_source=mail",
+            "out": "myapp://login/magic/*"
+        },
+        {
+            "name": "screen: a name that is not a path stays",
+            "capability": "browser",
+            "kind": "screen",
+            "in": "CheckoutScreen",
+            "out": "CheckoutScreen"
+        },
+        {
+            "name": "key: an acronym is its own word",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [],
+            "in": "AWSSecretKey",
+            "filtered": true
+        },
+        {
+            "name": "key: camelCase after an acronym",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [],
+            "in": "XMLHttpRequestToken",
+            "filtered": true
+        },
+        {
+            "name": "key: a word inside another word stays",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [],
+            "in": "spinner",
+            "filtered": false
+        },
+        {
+            "name": "key: an entry of two words",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [
+                "plan code"
+            ],
+            "in": "planCode",
+            "filtered": true
+        },
+        {
+            "name": "key: an entry of two words is not a prefix",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [
+                "plan code"
+            ],
+            "in": "plan_codes",
+            "filtered": false
+        },
+        {
+            "name": "key: a pattern entry matches anywhere in the key",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [
+                "/nationalid/i"
+            ],
+            "in": "customerNationalIdNumber",
+            "filtered": true
+        },
+        {
+            "name": "key: a substring entry from a framework filter list",
+            "capability": "common",
+            "kind": "key",
+            "redactedKeys": [
+                "/passw/i"
+            ],
+            "in": "old_passwrd",
+            "filtered": true
         }
     ]
 }

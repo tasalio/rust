@@ -28,36 +28,6 @@ const BLOCKED_IDS: [&str; 17] = [
     "[object object]",
 ];
 
-const REDACTED: [&str; 26] = [
-    "password",
-    "passwd",
-    "pwd",
-    "secret",
-    "token",
-    "auth",
-    "authorization",
-    "api key",
-    "apikey",
-    "private key",
-    "jwt",
-    "bearer",
-    "session",
-    "session id",
-    "sessionid",
-    "sid",
-    "cookie",
-    "set cookie",
-    "csrf",
-    "xsrf",
-    "credential",
-    "credentials",
-    "card number",
-    "cvv",
-    "ssn",
-    "iban",
-];
-
-#[cfg(any(feature = "reqwest", feature = "hyper"))]
 /// The value made in this process; a forked child makes its own. The parent's is leaked in the
 /// child, since its threads did not survive the fork.
 pub(crate) fn per_process<T: Clone>(
@@ -216,15 +186,24 @@ pub(crate) fn sample_hash(unit: &str) -> f64 {
     f64::from(hash) / f64::from(u32::MAX)
 }
 
-pub(crate) fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let mut end = max;
+/// The longest prefix of `s` within `max` bytes that ends on a character.
+pub(crate) fn boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    s[..end].to_owned()
+    end
+}
+
+pub(crate) fn truncate(s: &str, max: usize) -> String {
+    s[..boundary(s, max)].to_owned()
+}
+
+/// A type's name without its path or its parameters: `Vec` for `alloc::vec::Vec<u8>`.
+pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
+    let name = std::any::type_name::<T>();
+    let name = name.split('<').next().unwrap_or(name);
+    name.rsplit("::").next().unwrap_or(name)
 }
 
 /// A valid user or device id: trimmed, non-empty, at most 255 bytes, not a blocked value.
@@ -234,102 +213,42 @@ pub(crate) fn valid_id(id: &str) -> Option<String> {
     (!id.is_empty() && id.len() <= 255 && !BLOCKED_IDS.contains(&lower.as_str())).then(|| id.to_owned())
 }
 
-/// A bounded copy: strings cut to `max_str` bytes, nothing deeper than `depth` levels, at most
-/// `max_keys` keys per object. Recursion is bounded by `depth`, so a hostile value costs nothing.
-pub(crate) fn bounded(value: &Value, depth: usize, max_str: usize, max_keys: usize) -> Option<Value> {
-    Some(match value {
-        Value::String(s) => Value::String(truncate(s, max_str)),
-        Value::Array(items) if depth > 0 => {
-            Value::Array(items.iter().take(max_keys).filter_map(|v| bounded(v, depth - 1, max_str, max_keys)).collect())
-        }
-        Value::Object(map) if depth > 0 => Value::Object(
-            map.iter()
-                .take(max_keys)
-                .filter_map(|(k, v)| Some((truncate(k, max_str), bounded(v, depth - 1, max_str, max_keys)?)))
-                .collect(),
-        ),
-        Value::Array(_) | Value::Object(_) => return None,
-        other => other.clone(),
-    })
-}
-
-fn words(key: &str) -> Vec<String> {
-    let chars: Vec<char> = key.chars().collect();
-    let mut out = vec![String::new()];
-    for (i, &c) in chars.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|j| chars[j]);
-        let next = chars.get(i + 1);
-        if matches!(c, '_' | '-' | '.') || c.is_whitespace() {
-            out.push(String::new());
-            continue;
-        }
-        if c.is_uppercase()
-            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
-                || prev.is_some_and(char::is_uppercase) && next.is_some_and(|n| n.is_lowercase()))
-        {
-            out.push(String::new());
-        }
-        out.last_mut().unwrap().extend(c.to_lowercase());
-    }
-    out.retain(|w| !w.is_empty());
-    out
-}
-
-pub(crate) fn redacted(key: &str, extra: &[String]) -> bool {
-    let found = words(key);
-    REDACTED.iter().copied().chain(extra.iter().map(String::as_str)).any(|r| {
-        let run = words(r);
-        !run.is_empty() && found.windows(run.len()).any(|w| w == run)
-    })
-}
-
-/// Values under a sensitive key become `[Filtered]`, at every depth; the key stays.
-pub(crate) fn scrub(value: &mut Value, extra: &[String]) {
+/// Bounds a value in place: strings cut to `max_str` bytes, at most `max_keys` entries per
+/// container, nothing deeper than `depth` levels. False when the value itself is too deep.
+/// Recursion is bounded by `depth`, so a hostile value costs nothing.
+pub(crate) fn bound(value: &mut Value, depth: usize, max_str: usize, max_keys: usize) -> bool {
     match value {
+        Value::String(s) => s.truncate(boundary(s, max_str)),
+        Value::Array(_) | Value::Object(_) if depth == 0 => return false,
+        Value::Array(items) => {
+            items.truncate(max_keys);
+            items.retain_mut(|v| bound(v, depth - 1, max_str, max_keys));
+        }
         Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if redacted(key, extra) {
-                    *v = Value::String("[Filtered]".into());
-                } else {
-                    scrub(v, extra);
-                }
+            while map.len() > max_keys {
+                map.pop_last();
+            }
+            map.retain(|_, v| bound(v, depth - 1, max_str, max_keys));
+            if map.keys().any(|k| k.len() > max_str) {
+                *map = std::mem::take(map).into_iter().map(|(k, v)| (truncate(&k, max_str), v)).collect();
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, extra)),
         _ => {}
     }
+    true
 }
 
-/// The caller's properties as a scrubbed, bounded object. Anything that is not an object is empty.
-pub(crate) fn properties(value: Value, extra: &[String]) -> Map<String, Value> {
-    let Some(Value::Object(mut map)) = bounded(&value, MAX_DEPTH, MAX_STRING_BYTES, MAX_PROPERTIES) else {
-        return Map::new();
-    };
-    map.iter_mut().for_each(|(k, v)| {
-        if redacted(k, extra) {
-            *v = Value::String("[Filtered]".into());
-        } else {
-            scrub(v, extra);
-        }
-    });
-    map
+/// The caller's properties as a bounded object, its strings still long enough for redaction to
+/// see a secret across the limit. Anything that is not an object is empty.
+pub(crate) fn properties(mut value: Value, max_str: usize) -> Map<String, Value> {
+    bound(&mut value, MAX_DEPTH, max_str + crate::redact::SLACK, MAX_PROPERTIES);
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 pub(crate) const IDENTITY_ATTRIBUTES: [&str; 3] = ["user.id", "session.id", "device.id"];
-
-/// Span attributes, scrubbed like properties, except that a span keeps its own `user.id`, `session.id`
-/// and `device.id`: they link it to a person, and `session.id` holds the listed word `session`.
-pub(crate) fn span_attributes(value: Value, extra: &[String]) -> Map<String, Value> {
-    let own: Vec<(&str, Value)> =
-        IDENTITY_ATTRIBUTES.iter().filter_map(|&k| Some((k, value.get(k)?.clone()))).collect();
-    let mut map = properties(value, extra);
-    for (key, v) in own {
-        if let Some(slot) = map.get_mut(key) {
-            *slot = bounded(&v, MAX_DEPTH, MAX_STRING_BYTES, MAX_PROPERTIES).unwrap_or(Value::Null);
-        }
-    }
-    map
-}
 
 pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();

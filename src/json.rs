@@ -267,13 +267,13 @@ macro_rules! json {
         $m.insert($k.into(), $crate::json!([$($v)*])); $($crate::json!(@o $m $($rest)*);)?
     };
     (@o $m:ident $k:literal : $v:expr $(, $($rest:tt)*)?) => {
-        $m.insert($k.into(), $crate::ToJson::to_json(&$v)); $($crate::json!(@o $m $($rest)*);)?
+        $m.insert($k.into(), $crate::json!($v)); $($crate::json!(@o $m $($rest)*);)?
     };
     (@a $a:ident) => {};
     (@a $a:ident null $(, $($rest:tt)*)?) => { $a.push($crate::Value::Null); $($crate::json!(@a $a $($rest)*);)? };
     (@a $a:ident {$($v:tt)*} $(, $($rest:tt)*)?) => { $a.push($crate::json!({$($v)*})); $($crate::json!(@a $a $($rest)*);)? };
     (@a $a:ident [$($v:tt)*] $(, $($rest:tt)*)?) => { $a.push($crate::json!([$($v)*])); $($crate::json!(@a $a $($rest)*);)? };
-    (@a $a:ident $v:expr $(, $($rest:tt)*)?) => { $a.push($crate::ToJson::to_json(&$v)); $($crate::json!(@a $a $($rest)*);)? };
+    (@a $a:ident $v:expr $(, $($rest:tt)*)?) => { $a.push($crate::json!($v)); $($crate::json!(@a $a $($rest)*);)? };
     (null) => { $crate::Value::Null };
     ({$($t:tt)*}) => {{
         #[allow(unused_mut)]
@@ -287,7 +287,41 @@ macro_rules! json {
         $crate::json!(@a a $($t)*);
         $crate::Value::Array(a)
     }};
-    ($v:expr) => { $crate::ToJson::to_json(&$v) };
+    ($v:expr) => {{
+        #[allow(unused_imports)]
+        use $crate::__json::{Known as _, Unknown as _};
+        (&$crate::__json::Wrap(&$v)).json()
+    }};
+}
+
+/// How `json!` tells a value with a JSON form from one without, at compile time.
+#[doc(hidden)]
+pub mod __json {
+    use super::{ToJson, Value};
+
+    pub struct Wrap<'a, T: ?Sized>(pub &'a T);
+
+    pub trait Known {
+        fn json(&self) -> Value;
+    }
+
+    impl<T: ToJson + ?Sized> Known for Wrap<'_, T> {
+        fn json(&self) -> Value {
+            self.0.to_json()
+        }
+    }
+
+    pub trait Unknown {
+        fn json(&self) -> Value;
+    }
+
+    /// A value of a type without [`ToJson`] is sent as the name of its type. None of its own
+    /// code runs: not `Display`, not `Debug`.
+    impl<T: ?Sized> Unknown for &Wrap<'_, T> {
+        fn json(&self) -> Value {
+            Value::String(crate::util::short_type_name::<T>().to_owned())
+        }
+    }
 }
 
 /// Compact JSON.

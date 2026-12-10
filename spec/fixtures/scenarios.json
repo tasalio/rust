@@ -3,13 +3,14 @@
   "version": 1,
   "$notes": {
     "capability": "common: every SDK. server: backend SDKs serving many people from one process (scopes, per-call identity, several clients). browser: the page-owned identity SDK; mobile SDKs run these too.",
-    "respond": "Responses served in order to the SDK's requests, each {status, body?, headers?}. Once exhausted, every request gets 202 {received, rejected: 0, errors: []}. `endpoint` restricts a response to requests for that path.",
+    "respond": "Responses served in order to the SDK's requests, each {status, body?, headers?, delayMs?}. Once exhausted, every request gets 202 {received, rejected: 0, errors: []}. `endpoint` restricts a response to requests for that path. Status 0 is a network failure: the request gets no answer. `delayMs` holds the answer that long.",
     "clients": "Named clients, each with its own key. Steps and expectations address one with `client`; the default is the first. A browser SDK only runs scenarios with one client.",
-    "steps": "{do, args?, client?} calls a public method. `withScope` and `enterScope` take nested `steps`. `parallel` runs `branches` concurrently; a {do: 'yield'} step waits one macrotask so branches interleave deterministically. `returns` asserts the (awaited) result; `throws` asserts the message of what the call threw. `error(message)` in args is a new Error with that message; `bigint(n)` is a BigInt. `scopeFromRequest` opens a fresh scope from a request `{headers}`: `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies. `request` runs nested steps inside a framework request `{method, route, path, headers, status}`. `hostFetch` makes a request through the runtime's own HTTP client, as the app would. `repeat` runs its nested steps `args[0]` times.",
-    "hooks": "`options.hooks` names a hook behaviour instead of code: poisonProperty makes beforeTrack add a top-level BigInt field to events whose name is `poison`.",
-    "expect": "`sent`: each entry must match at least one wire item (partial deep match; null means the key is absent or empty; an array matches element-wise from the start). `notSent`: no wire item may match. `requests`: exact count per endpoint of requests carrying at least one record (a request carrying only a client report is not counted). `errorCount`: {message: n} occurrences sent. `report`: entries that must appear in some request's client_report.discarded. Endpoints: /v1/batch events are `item` (the `batch[]` entries) and identify entries are `identify` (the `identify[]` entries); /v1/errors items are `item` (the `errors[]` entries). An error's message is `exceptions[0].value`. `hostRequests`: requests the app's own HTTP client made, matched by `url` and `headers` (null means the header is absent). `logged`: levels the SDK must have logged at least once. `spanCount`: spans sent in all. `cookies` and `storage`: see consent.json.",
-    "pseudoSteps": "{do: 'value', args: [v]} makes the enclosing callback return v. {do: 'throw', args: [message]} throws new Error(message). {do: 'close', await: false} starts close without waiting, and {do: 'awaitClose'} waits for that same close. `props(N)` in args is an object with N distinct string properties.",
-    "matchers": "`maxTopLevelKeys: {of, max}` counts the union of top-level keys across the named fields of the matched item. `capture: {field: label}` remembers the matched item's field value under label; `differs: {field: label}` requires the field to be present and different from the remembered value. `same: {field: label}` requires the field to equal the remembered value. The value \"any\" matches any non-empty value; `{contains: s}` a string containing s; `{pattern: re}` a matching string; `{equals: label}` a remembered value."
+    "steps": "{do, args?, client?} calls a public method. `withScope` and `enterScope` take nested `steps`. `parallel` runs `branches` concurrently; a {do: 'yield'} step waits one macrotask so branches interleave deterministically. `returns` asserts the (awaited) result; `throws` asserts the message of what the call threw. `error(message)` in args is a new Error with that message; `bigint(n)` is a BigInt. `scopeFromRequest` opens a fresh scope from a request `{headers}`: `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies. `request` runs nested steps inside a framework request `{method, route, path, headers, status}`. `hostFetch` makes a request through the runtime's own HTTP client, as the app would. `repeat` runs its nested steps `args[0]` times. `signal` sends the process a signal, such as SIGTERM, with no handler of the app's own installed; `crash` throws an uncaught error with the given message.",
+    "hooks": "`options.hooks` names a hook behaviour instead of code: poisonProperty makes beforeTrack add a top-level BigInt field to events whose name is `poison`; addSecret makes beforeTrack set `note` and beforeSend set the first exception's value, both to `paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc`; reentrant makes beforeSend and beforeTrack call track, captureMessage and flush on the same client before returning the record.",
+    "expect": "`sent`: each entry must match at least one wire item (partial deep match; null means the key is absent or empty; an array matches element-wise from the start). `notSent`: no wire item may match. `requests`: exact count per endpoint of requests carrying at least one record (a request carrying only a client report is not counted). `errorCount`: {message: n} occurrences sent. `report`: entries that must appear in some request's client_report.discarded. Endpoints: /v1/batch events are `item` (the `batch[]` entries) and identify entries are `identify` (the `identify[]` entries); /v1/errors items are `item` (the `errors[]` entries). An error's message is `exceptions[0].value`. `hostRequests`: requests the app's own HTTP client made, matched by `url` and `headers` (null means the header is absent). `logged`: levels the SDK must have logged at least once. `spanCount`: spans sent in all. `cookies` and `storage`: see consent.json. `neverSent`: strings no request body may contain, checked on the decompressed bytes. `itemCount`: exact count of `item`s sent per endpoint; identify entries are not items. `first`: the endpoint of the first request that carries a record. `exitCode`: what the process exited with.",
+    "pseudoSteps": "{do: 'value', args: [v]} makes the enclosing callback return v. {do: 'throw', args: [message]} throws new Error(message). {do: 'close', await: false} starts close without waiting, and {do: 'awaitClose'} waits for that same close. `props(N)` in args is an object with N distinct string properties. `repeat(s,n)` inside a string argument is s repeated n times. `$key` inside a string argument or a `neverSent` entry is the client's own key.",
+    "matchers": "`maxTopLevelKeys: {of, max}` counts the union of top-level keys across the named fields of the matched item. `capture: {field: label}` remembers the matched item's field value under label; `differs: {field: label}` requires the field to be present and different from the remembered value. `same: {field: label}` requires the field to equal the remembered value. The value \"any\" matches any non-empty value; `{contains: s}` a string containing s; `{pattern: re}` a matching string; `{equals: label}` a remembered value.",
+    "options": "`options` are merged over the test's defaults. `$env` sets environment variables before init."
   },
   "scenarios": [
     {
@@ -1718,6 +1719,145 @@
             }
           }
         ]
+      }
+    },
+    {
+      "name": "408 is retried like 503",
+      "capability": "common",
+      "respond": [
+        {
+          "status": 408
+        }
+      ],
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "a"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": false
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/batch": 2
+        }
+      }
+    },
+    {
+      "name": "a caller-supplied event id is sent as given",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "paid",
+            {},
+            {
+              "eventId": "0f2a2f9c-1f2b-4c0a-9a1e-1d6b1f6c9a11"
+            }
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)",
+            {
+              "eventId": "6c1d4f0e-8b2a-4e5f-9c3d-7a1b2c3d4e5f"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "paid",
+              "event_id": "0f2a2f9c-1f2b-4c0a-9a1e-1d6b1f6c9a11"
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "event_id": "6c1d4f0e-8b2a-4e5f-9c3d-7a1b2c3d4e5f"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SIGTERM flushes the queue, then the process exits as it would have",
+      "capability": "server",
+      "steps": [
+        {
+          "do": "repeat",
+          "args": [
+            10
+          ],
+          "steps": [
+            {
+              "do": "track",
+              "args": [
+                "queued"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "signal",
+          "args": [
+            "SIGTERM"
+          ]
+        }
+      ],
+      "expect": {
+        "itemCount": {
+          "/v1/batch": 10
+        },
+        "exitCode": 143
+      }
+    },
+    {
+      "name": "a crash is sent ahead of the queue",
+      "capability": "server",
+      "steps": [
+        {
+          "do": "repeat",
+          "args": [
+            999
+          ],
+          "steps": [
+            {
+              "do": "track",
+              "args": [
+                "queued"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "crash",
+          "args": [
+            "boom"
+          ]
+        }
+      ],
+      "expect": {
+        "first": "/v1/errors",
+        "errorCount": {
+          "boom": 1
+        }
       }
     }
   ]

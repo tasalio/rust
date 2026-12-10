@@ -81,7 +81,8 @@
             "send_error",
             "ratelimit",
             "invalid",
-            "deduplicated"
+            "deduplicated",
+            "consent"
         ],
         "categories": [
             "event",
@@ -90,6 +91,15 @@
             "log",
             "span",
             "replay"
+        ],
+        "overhead": [
+            "init_ms",
+            "capture_p99_ms",
+            "longest_task_ms",
+            "queue_high_water",
+            "requests",
+            "bytes_raw",
+            "bytes_sent"
         ]
     },
     "sourcemaps": {
@@ -100,7 +110,10 @@
         "compression": [
             "gzip"
         ],
-        "maxNameBytes": 64
+        "maxNameBytes": 64,
+        "maxSymbolFileBytes": 67108864,
+        "maxSymbolFilesPerRequest": 4,
+        "maxSymbolFilesPerRelease": 16
     },
     "replay": {
         "maxHeaderBytes": 16384,
@@ -111,5 +124,27 @@
         "clockWindowMs": 86400000,
         "maxUrls": 25,
         "maxUrlBytes": 2048
+    },
+    "otlp": {
+        "maxBodyBytes": 5242880,
+        "maxRecords": 20000,
+        "maxAttributes": 128,
+        "maxKeyBytes": 255,
+        "maxValueBytes": 2048,
+        "maxLongValueBytes": 16384,
+        "longValueKeys": [
+            "exception.stacktrace",
+            "db.query.text",
+            "db.statement"
+        ],
+        "maxBodyTextBytes": 32768,
+        "maxNameBytes": 512,
+        "maxDepth": 16,
+        "maxSpanEvents": 64,
+        "maxLinks": 32,
+        "timestampWindow": {
+            "past": "-7 days",
+            "future": "+10 minutes"
+        }
     }
 }

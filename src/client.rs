@@ -1,8 +1,9 @@
 use crate::error;
 use crate::options::{Config, Diag, Level, Options, SamplingContext};
+use crate::redact::{MASK, Redactor, SLACK};
 use crate::scope::{self, Entry, Scope, ScopeFuture, Trace};
 use crate::trace::{self, SpanData};
-use crate::transport::{HttpRequest, Kind, Sender, Shared};
+use crate::transport::{Flushing, HttpRequest, Kind, Sender, Shared};
 use crate::util::{self, valid_id};
 use crate::{Map, ToJson, Value, json};
 use std::backtrace::Backtrace;
@@ -10,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const DENY: [&str; 5] = [
@@ -23,6 +24,10 @@ const DENY: [&str; 5] = [
 const CANONICAL_TRAITS: [&str; 5] = ["$email", "$name", "$username", "$avatar", "$created"];
 const MAX_SPANS_PER_TRACE: usize = 1000;
 const MAX_BREADCRUMBS: usize = 50;
+const MAX_CRUMB_BYTES: usize = 1024;
+const MAX_TAG_BYTES: usize = 200;
+const MAX_MESSAGE_BYTES: usize = 8192;
+const MAX_SOURCE_LINE_BYTES: usize = 256;
 
 /// Per-call additions for one capture, event or identify:
 /// `CallOptions::new().user_id("42").tag("plan", "pro")`.
@@ -34,6 +39,8 @@ pub struct CallOptions {
     pub(crate) tags: BTreeMap<String, String>,
     pub(crate) context: Option<Value>,
     pub(crate) fingerprint: Vec<String>,
+    pub(crate) event_id: Option<String>,
+    pub(crate) timestamp: Option<std::time::SystemTime>,
 }
 
 impl CallOptions {
@@ -69,6 +76,19 @@ impl CallOptions {
         self
     }
 
+    /// Your own idempotency key for this event or error, sent as given: a retry of the same
+    /// work with the same id is stored once.
+    pub fn event_id(mut self, id: impl Into<String>) -> Self {
+        self.event_id = Some(id.into());
+        self
+    }
+
+    /// When it happened, in place of now.
+    pub fn timestamp(mut self, at: std::time::SystemTime) -> Self {
+        self.timestamp = Some(at);
+        self
+    }
+
     /// Set only to group on purpose; never per occurrence.
     pub fn fingerprint(mut self, parts: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.fingerprint = parts.into_iter().map(Into::into).collect();
@@ -99,6 +119,141 @@ impl From<std::process::ExitStatus> for CheckIn {
     }
 }
 
+/// A heartbeat's schedule, sent with a check-in to create the heartbeat when its handle is new,
+/// or to update it: `Monitor::schedule("0 3 * * *").timezone("Europe/Amsterdam").grace(10)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Monitor {
+    name: Option<String>,
+    schedule: Option<String>,
+    interval_seconds: Option<u64>,
+    timezone: Option<String>,
+    grace: Option<u32>,
+}
+
+impl Monitor {
+    /// A job that runs on a cron expression.
+    pub fn schedule(cron: impl Into<String>) -> Monitor {
+        Monitor { schedule: Some(cron.into()), ..Monitor::default() }
+    }
+
+    /// A job that runs every `interval`.
+    pub fn interval(interval: Duration) -> Monitor {
+        Monitor { interval_seconds: Some(interval.as_secs()), ..Monitor::default() }
+    }
+
+    /// The name shown in Tasalio; the handle when left out.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// The IANA timezone the cron expression is read in.
+    pub fn timezone(mut self, timezone: impl Into<String>) -> Self {
+        self.timezone = Some(timezone.into());
+        self
+    }
+
+    /// Minutes a run may be late before the heartbeat is down.
+    pub fn grace(mut self, minutes: u32) -> Self {
+        self.grace = Some(minutes);
+        self
+    }
+
+    fn json(&self) -> Value {
+        let mut monitor = Map::new();
+        let fields = [
+            ("name", self.name.as_ref().map(|v| json!(v))),
+            ("schedule", self.schedule.as_ref().map(|v| json!(v))),
+            ("interval_seconds", self.interval_seconds.map(|v| json!(v))),
+            ("timezone", self.timezone.as_ref().map(|v| json!(v))),
+            ("grace", self.grace.map(|v| json!(v))),
+        ];
+        monitor.extend(fields.into_iter().filter_map(|(key, value)| Some((key.to_owned(), value?))));
+        Value::Object(monitor)
+    }
+}
+
+/// What a check-in carries beside its status:
+/// `CheckInOptions::new().run_id("run-1").monitor(Monitor::schedule("0 3 * * *"))`.
+#[derive(Clone, Debug, Default)]
+pub struct CheckInOptions {
+    run_id: Option<String>,
+    duration: Option<Duration>,
+    output: Option<String>,
+    monitor: Option<Monitor>,
+    event_id: Option<String>,
+}
+
+impl CheckInOptions {
+    pub fn new() -> CheckInOptions {
+        CheckInOptions::default()
+    }
+
+    /// Pairs a start with its finish: letters, digits and `-`, up to 36.
+    pub fn run_id(mut self, id: impl Into<String>) -> Self {
+        self.run_id = Some(id.into());
+        self
+    }
+
+    /// How long the run took; left out, the server measures from the start.
+    pub fn duration(mut self, duration: Duration) -> Self {
+        self.duration = Some(duration);
+        self
+    }
+
+    /// The run's log, shown on a failure. Its last 10,000 bytes are sent, redacted.
+    pub fn output(mut self, output: impl Into<String>) -> Self {
+        self.output = Some(output.into());
+        self
+    }
+
+    pub fn monitor(mut self, monitor: Monitor) -> Self {
+        self.monitor = Some(monitor);
+        self
+    }
+}
+
+/// A heartbeat from [`Client::start_heartbeat`], pinged on a timer for as long as it lives.
+#[derive(Clone, Debug)]
+pub struct Heartbeat {
+    client: Client,
+    handle: String,
+}
+
+impl Heartbeat {
+    /// Says the work loop is alive. Once called, a ping goes out only when it was called again
+    /// since the last one, so a loop that hangs stops the pings.
+    pub fn tick(&self) {
+        if let Some(shared) = self.client.shared() {
+            shared.tick_beat(&self.handle);
+        }
+    }
+
+    /// Stops the pings. Nothing more is sent for this heartbeat.
+    pub fn stop(&self) {
+        if let Some(shared) = self.client.shared() {
+            shared.stop_beat(&self.handle);
+        }
+    }
+}
+
+const MAX_OUTPUT_BYTES: usize = 10_000;
+const MIN_BEAT: Duration = Duration::from_secs(30);
+
+/// Exactly 32 lowercase hex characters is a heartbeat's token; anything else is a handle.
+fn is_token(monitor: &str) -> bool {
+    monitor.len() == 32 && monitor.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The last `max` bytes of `text`, from a whole character.
+fn tail(text: &str, max: usize) -> &str {
+    let mut start = text.len().saturating_sub(max);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 pub(crate) struct Inner {
     pub(crate) config: Config,
     pub(crate) diag: Arc<Diag>,
@@ -106,7 +261,12 @@ pub(crate) struct Inner {
     sender: Option<Mutex<(u32, Arc<Shared>)>>,
     pub(crate) root: Arc<Mutex<Scope>>,
     otlp: bool,
+    pub(crate) redactor: Redactor,
     seen: Mutex<VecDeque<(String, Instant)>>,
+    /// The error valve: each shape, when its minute started and how many it has sent in it.
+    valve: Mutex<VecDeque<(String, Instant, u32)>>,
+    /// Log records that may still be sent, and when that was last counted.
+    log_bucket: Mutex<(f64, Instant)>,
     closed: Mutex<Option<bool>>,
 }
 
@@ -134,10 +294,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Runs a `before*` hook. A hook that panics or returns something that is not a record drops only that record.
+/// Runs a `before*` hook. A hook that panics or returns something that is not a record drops
+/// only that record. A record made from inside a hook is queued as it is: the hook is not run
+/// on it, so a hook that captures cannot recurse.
 fn hook(diag: &Diag, hook: &Option<crate::options::Hook>, record: Value) -> Option<Value> {
-    let Some(hook) = hook else { return Some(record) };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(record))) {
+    let Some(hook) = hook.as_ref().filter(|_| !scope::in_callback()) else {
+        return Some(record);
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scope::callback(|| hook(record)))) {
         Ok(Some(v)) if v.is_object() => Some(v),
         Ok(Some(_)) => {
             diag.log(Level::Warn, "hook_shape", "a before* hook returned something that is not a record; dropped");
@@ -164,6 +328,24 @@ impl Client {
             diag.log(Level::Warn, "options", warning);
         }
         let otlp = !config.key.starts_with("tsl_pk_");
+        let (mut redactor, refused) = Redactor::new(&config.opts.redacted_keys);
+        for entry in refused {
+            diag.log(
+                Level::Warn,
+                "redacted_keys",
+                &format!("redacted_keys entry {entry} is a pattern with lookaround, a backreference or a Unicode class, which cannot run here; it is ignored"),
+            );
+        }
+        let mut secrets = config.opts.redact_values.clone();
+        secrets.push(config.key.clone());
+        if config.opts.redact_env_values {
+            secrets.extend(std::env::vars_os().filter_map(|(name, value)| {
+                let value = value.into_string().ok()?;
+                let secret = value.len() >= 12 && !value.bytes().all(|b| b.is_ascii_digit());
+                (secret && redactor.key(name.to_str()?)).then_some(value)
+            }));
+        }
+        redactor.add_values(secrets);
         #[cfg(feature = "reqwest")]
         let sender =
             config.opts.transport.clone().or_else(|| {
@@ -204,6 +386,9 @@ impl Client {
             resource.insert("host.arch".into(), json!(util::host_arch()));
             resource.insert("process.runtime.name".into(), json!("rustc"));
             resource.insert("process.runtime.version".into(), json!(env!("TASALIO_RUSTC_VERSION")));
+            if let Some(name) = &config.opts.server_name {
+                resource.insert("host.name".into(), json!(name));
+            }
             let opts = &config.opts;
             let shared = Shared::start(
                 Sender {
@@ -214,8 +399,10 @@ impl Client {
                     flush_at: opts.flush_at.max(1),
                     interval: Duration::from_millis(opts.flush_interval_ms.max(10)),
                     max_queue: opts.max_queue_size.max(1),
+                    max_queue_bytes: opts.max_queue_bytes.max(1),
+                    max_batch: opts.max_batch_size.max(1),
                     context: context.to_string(),
-                    resource: json!({ "attributes": trace::attributes(&resource) }).to_string(),
+                    resource,
                     diag: diag.clone(),
                 },
                 None,
@@ -226,6 +413,7 @@ impl Client {
             None
         };
         let root = Scope { tags: config.opts.tags.clone(), ..Scope::default() };
+        let log_burst = config.max_logs_per_second;
         Client {
             inner: Arc::new(Inner {
                 config,
@@ -233,7 +421,10 @@ impl Client {
                 sender: shared,
                 root: Arc::new(Mutex::new(root)),
                 otlp,
+                redactor,
                 seen: Mutex::default(),
+                valve: Mutex::default(),
+                log_bucket: Mutex::new((f64::from(log_burst) * 10.0, Instant::now())),
                 closed: Mutex::default(),
             }),
         }
@@ -451,6 +642,18 @@ impl Client {
                 seen.pop_front();
             }
         }
+        if !self.admit(format!("{kind}|{value}|{}", error.at)) {
+            diag.log(
+                Level::Warn,
+                "error_valve",
+                &format!(
+                    "{kind} was sent {} times in a minute; the rest are dropped until the minute ends",
+                    opts.max_errors_per_minute
+                ),
+            );
+            shared.record("ratelimit", "error", 1);
+            return None;
+        }
         if util::random_f64() >= self.rate(Some(&shared), opts.error_sample_rate, "/error_sample_rate") {
             shared.record("sample_rate", "error", 1);
             return None;
@@ -474,22 +677,15 @@ impl Client {
             }
             (tags, context, json!(scope.breadcrumbs), scope.request.clone())
         });
-        let tags: Map<String, Value> = tags
-            .into_iter()
-            .take(32)
-            .map(|(k, v)| {
-                let v =
-                    if util::redacted(&k, &opts.redacted_keys) { "[Filtered]".into() } else { util::truncate(&v, 200) };
-                (util::truncate(&k, 32), json!(v))
-            })
-            .collect();
-        let context = util::properties(Value::Object(context), &opts.redacted_keys);
+        let tags: Map<String, Value> =
+            tags.into_iter().take(32).map(|(k, v)| (util::truncate(&k, 32), Value::String(v))).collect();
+        let context = util::properties(Value::Object(context), util::MAX_STRING_BYTES);
         let (trace_id, span_id) = self.trace_ids();
-        let event_id = util::uuid();
+        let event_id = call.event_id.clone().unwrap_or_else(util::uuid);
         let handled = call.handled.unwrap_or(error.mechanism == "manual" || error.mechanism == "logger");
         let mut item = json!({
             "event_id": event_id,
-            "timestamp": util::iso8601(util::now_ms()),
+            "timestamp": timestamp(call),
             "level": error.level,
             "environment": self.inner.config.environment,
             "exceptions": error.exceptions,
@@ -531,7 +727,10 @@ impl Client {
             if item.is_none() {
                 client.shared().inspect(|s| s.record("before_send", "error", 1));
             }
-            item.map(|i| i.to_string())
+            item.map(|mut item| {
+                client.finish_error(&mut item);
+                item.to_string()
+            })
         };
         let queued = if scope::in_panic_hook() || opts.before_send.is_none() {
             shared.push_later(Kind::Error, Box::new(finish))
@@ -543,6 +742,60 @@ impl Client {
             diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
         }
         queued.then_some(event_id)
+    }
+
+    /// The error valve: at most `max_errors_per_minute` of one shape a minute, over the 50
+    /// shapes seen last.
+    fn admit(&self, shape: String) -> bool {
+        let max = self.opts().max_errors_per_minute;
+        let mut valve = lock(&self.inner.valve);
+        let now = Instant::now();
+        let mut entry = match valve.iter().position(|(seen, ..)| *seen == shape) {
+            Some(i) => valve.remove(i).unwrap_or((shape, now, 0)),
+            None => (shape, now, 0),
+        };
+        if now.duration_since(entry.1) >= Duration::from_secs(60) {
+            (entry.1, entry.2) = (now, 0);
+        }
+        entry.2 += 1;
+        let admitted = max == 0 || entry.2 <= max;
+        valve.push_back(entry);
+        if valve.len() > 50 {
+            valve.pop_front();
+        }
+        admitted
+    }
+
+    /// Redaction, after `before_send` so a hook cannot bring a secret back: messages, source
+    /// lines, tags, context, breadcrumbs and the request. Types, files and functions are left alone.
+    fn finish_error(&self, item: &mut Value) {
+        let redactor = &self.inner.redactor;
+        let Some(item) = item.as_object_mut() else { return };
+        for exception in item.get_mut("exceptions").and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(exception) = exception.as_object_mut() else { continue };
+            if let Some(Value::String(value)) = exception.get_mut("value") {
+                redactor.cut(value, MAX_MESSAGE_BYTES);
+            }
+            for frame in exception.get_mut("stack").and_then(Value::as_array_mut).into_iter().flatten() {
+                let Some(frame) = frame.as_object_mut() else { continue };
+                for lines in ["context_line", "pre_context", "post_context"] {
+                    if let Some(lines) = frame.get_mut(lines) {
+                        redactor.finish(lines, MAX_SOURCE_LINE_BYTES);
+                    }
+                }
+            }
+        }
+        let limits = [
+            ("tags", MAX_TAG_BYTES),
+            ("context", util::MAX_STRING_BYTES),
+            ("breadcrumbs", MAX_CRUMB_BYTES),
+            ("request", 1024),
+        ];
+        for (key, max) in limits {
+            if let Some(value) = item.get_mut(key) {
+                redactor.finish(value, max);
+            }
+        }
     }
 
     // ---- events and identity ----
@@ -568,7 +821,7 @@ impl Client {
             return self.invalid(Kind::Event, "an explicit device id is not a valid id; the event is not sent");
         }
         let opts = self.opts();
-        let properties = util::properties(properties.into_json(), &opts.redacted_keys);
+        let properties = util::properties(properties.into_json(), util::MAX_STRING_BYTES);
         let (user, device, session, mut payload) = self.read(|scope| {
             let mut payload = scope.registered.clone();
             payload.extend(properties);
@@ -585,16 +838,23 @@ impl Client {
         while payload.len() > util::MAX_PROPERTIES {
             payload.pop_last();
         }
-        let mut item = json!({ "name": name, "event_id": util::uuid(), "timestamp": util::iso8601(util::now_ms()), "payload": payload });
+        let event_id = call.event_id.clone().unwrap_or_else(util::uuid);
+        let mut item = json!({ "name": name, "event_id": event_id, "timestamp": timestamp(call), "payload": payload });
         for (key, value) in [("user_id", &user), ("device_id", &device), ("session_id", &session)] {
             if let Some(value) = value {
                 item[key] = json!(value);
             }
         }
-        let Some(item) = hook(&self.inner.diag, &opts.before_track, item).filter(|i| i["name"].is_string()) else {
+        let Some(mut item) = hook(&self.inner.diag, &opts.before_track, item).filter(|i| i["name"].is_string()) else {
             shared.record("before_send", "event", 1);
             return;
         };
+        if let Some(payload) = item.as_object_mut().and_then(|i| i.get_mut("payload")) {
+            if opts.before_track.is_some() {
+                *payload = Value::Object(util::properties(std::mem::take(payload), util::MAX_STRING_BYTES));
+            }
+            self.inner.redactor.finish(payload, util::MAX_STRING_BYTES);
+        }
         let unit = user.or(device);
         let sample = unit.map_or_else(util::random_f64, |u| util::sample_hash(&u));
         if sample >= self.rate(Some(&shared), opts.event_sample_rate, "/event_sample_rate") {
@@ -642,11 +902,8 @@ impl Client {
     fn send_traits(&self, user: String, device: Option<String>, set: Value, set_once: Value, unset: Vec<String>) {
         let Some(shared) = self.live() else { return };
         let (mut set, mut set_once, unset, drops) = traits(&set, &set_once, &unset);
-        for (key, value) in set.iter_mut().chain(set_once.iter_mut()) {
-            if util::redacted(key, &self.opts().redacted_keys) {
-                *value = json!("[Filtered]");
-            }
-        }
+        self.inner.redactor.finish_map(&mut set, 255);
+        self.inner.redactor.finish_map(&mut set_once, 255);
         for (key, code) in drops {
             self.inner.diag.log(Level::Warn, "trait", &format!("trait {key:?} dropped ({code})"));
         }
@@ -692,13 +949,16 @@ impl Client {
 
     /// Error context under `name`. Never added to events.
     pub fn set_context(&self, name: &str, value: impl ToJson) {
-        let value = util::bounded(&value.into_json(), util::MAX_DEPTH, util::MAX_STRING_BYTES, util::MAX_PROPERTIES);
-        lock(&self.scope()).context.insert(name.to_owned(), value.unwrap_or(Value::Null));
+        let mut value = value.into_json();
+        if !util::bound(&mut value, util::MAX_DEPTH, util::MAX_STRING_BYTES + SLACK, util::MAX_PROPERTIES) {
+            value = Value::Null;
+        }
+        lock(&self.scope()).context.insert(name.to_owned(), value);
     }
 
     /// Properties added to every event from this scope. Never added to errors.
     pub fn register(&self, properties: impl ToJson) {
-        let props = util::properties(properties.into_json(), &self.opts().redacted_keys);
+        let props = util::properties(properties.into_json(), util::MAX_STRING_BYTES);
         lock(&self.scope()).registered.extend(props);
     }
 
@@ -708,11 +968,15 @@ impl Client {
 
     /// Records a step for the next error: `{"category", "message", "level", "data"}`.
     pub fn add_breadcrumb(&self, crumb: impl ToJson) {
-        let Some(Value::Object(mut crumb)) = util::bounded(&crumb.into_json(), 3, 1024, 50) else { return };
+        let mut crumb = crumb.into_json();
+        util::bound(&mut crumb, 3, MAX_CRUMB_BYTES + SLACK, 50);
+        let Value::Object(mut crumb) = crumb else { return };
         crumb.entry("timestamp".into()).or_insert_with(|| json!(util::iso8601(util::now_ms())));
-        let mut crumb = Value::Object(crumb);
-        util::scrub(&mut crumb, &self.opts().redacted_keys);
-        let Some(crumb) = hook(&self.inner.diag, &self.opts().before_breadcrumb, crumb) else { return };
+        let Some(mut crumb) = hook(&self.inner.diag, &self.opts().before_breadcrumb, Value::Object(crumb)) else {
+            return;
+        };
+        util::bound(&mut crumb, 3, MAX_CRUMB_BYTES + SLACK, 50);
+        self.inner.redactor.finish(&mut crumb, MAX_CRUMB_BYTES);
         let scope = self.scope();
         let mut scope = lock(&scope);
         scope.breadcrumbs.push_back(crumb);
@@ -888,7 +1152,8 @@ impl Client {
             let own: Vec<Value> = attributes.iter().map(|a| a["key"].clone()).collect();
             attributes.extend(self.identity_attributes().into_iter().filter(|a| !own.contains(&a["key"])));
         }
-        if let Some(record) = hook(&self.inner.diag, &self.opts().before_send_span, record) {
+        if let Some(mut record) = hook(&self.inner.diag, &self.opts().before_send_span, record) {
+            self.inner.redactor.finish_otlp(&mut record);
             self.push(&shared, Kind::Span, record);
         }
     }
@@ -939,8 +1204,7 @@ impl Client {
     }
 
     fn own_span(&self, name: &str, attributes: impl ToJson) -> SpanData {
-        let redacted = &self.opts().redacted_keys;
-        self.begin_span(name.to_owned(), trace::INTERNAL, || util::span_attributes(attributes.into_json(), redacted))
+        self.begin_span(name.to_owned(), trace::INTERNAL, || attribute_map(attributes.into_json()))
     }
 
     /// The `traceparent` of the active span, for work that goes on elsewhere, such as a queued
@@ -1009,7 +1273,7 @@ impl Client {
     ) -> RequestUnit {
         scope::run(scope::with_entry(Entry { trace: None, ..self.fresh() }), || {
             self.scope_from_headers(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            let kept = request_headers(headers, self.opts().send_default_pii, &self.opts().redacted_keys);
+            let kept = request_headers(headers, self.opts(), &self.inner.redactor);
             let path = route.map_or_else(|| trace::reduce_path(path), str::to_owned);
             let path = util::truncate(&path, 1024);
             {
@@ -1029,39 +1293,119 @@ impl Client {
                 ];
                 attributes.into_iter().filter_map(|(k, v)| Some((k.to_owned(), json!(v?)))).collect()
             });
+            let mut span = span;
+            if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && is_bot(v)) {
+                span.sampled = false;
+                if let Some(trace) = &mut span.trace {
+                    trace.sampled = false;
+                }
+            }
             RequestUnit { ctx: self.span_ctx(&span), client: self.clone(), span: Some(span), status: None }
         })
     }
 
     // ---- logs ----
 
-    /// A log record with the current trace and identity.
-    pub fn log(&self, level: Level, message: &str, attributes: impl ToJson) {
-        let attributes = util::properties(attributes.into_json(), &self.opts().redacted_keys);
+    /// A log record with the current trace and identity. A string is the body; an object as the
+    /// message becomes attributes, with its JSON as the body.
+    pub fn log(&self, level: Level, message: impl ToJson, attributes: impl ToJson) {
+        if !self.logs_at(level) {
+            return;
+        }
+        let mut attributes = attribute_map(attributes.into_json());
+        let message = match message.into_json() {
+            Value::String(text) => Some(text),
+            Value::Null => Some(String::new()),
+            Value::Object(map) => {
+                attributes.extend(attribute_map(Value::Object(map)));
+                None
+            }
+            other => Some(other.to_string()),
+        };
         let (trace_id, span_id) = self.trace_ids();
-        self.log_record(level, message, attributes, trace_id, span_id);
+        self.log_record(level, message, attributes, trace_id, span_id, None);
     }
 
+    /// A log record for an error: the body is its type and message, and `exception.type` and
+    /// `exception.message` are set. It is not captured as an error; `capture_error` does that.
+    pub fn log_error(&self, level: Level, err: &(dyn std::error::Error + 'static), attributes: impl ToJson) {
+        if !self.logs_at(level) {
+            return;
+        }
+        let mut attributes = attribute_map(attributes.into_json());
+        let body = exception_attributes(&mut attributes, &error::type_name(err), &err.to_string());
+        let (trace_id, span_id) = self.trace_ids();
+        self.log_record(level, Some(body), attributes, trace_id, span_id, None);
+    }
+
+    /// Whether a record at `level` passes `log_level`, for every way a log comes in.
+    pub(crate) fn logs_at(&self, level: Level) -> bool {
+        self.inner.config.log_level.is_some_and(|floor| level >= floor)
+    }
+
+    /// `max_logs_per_second`: a bucket of ten seconds' worth, refilled at the rate.
+    fn log_admitted(&self) -> bool {
+        let rate = f64::from(self.inner.config.max_logs_per_second);
+        if rate == 0.0 {
+            return true;
+        }
+        let mut bucket = lock(&self.inner.log_bucket);
+        let now = Instant::now();
+        bucket.0 = (bucket.0 + now.duration_since(bucket.1).as_secs_f64() * rate).min(rate * 10.0);
+        bucket.1 = now;
+        let admitted = bucket.0 >= 1.0;
+        if admitted {
+            bucket.0 -= 1.0;
+        }
+        admitted
+    }
+
+    /// `message` `None` is a record without one: the body is its attributes as JSON, redacted.
     pub(crate) fn log_record(
         &self,
         level: Level,
-        message: &str,
+        message: Option<String>,
         attributes: Map<String, Value>,
         trace_id: Option<String>,
         span_id: Option<String>,
+        logger: Option<&str>,
     ) {
+        if !self.logs_at(level) {
+            return;
+        }
         let Some(shared) = self.live_for("logs") else { return };
+        if !self.log_admitted() {
+            shared.record("ratelimit", "log", 1);
+            return self.inner.diag.log(
+                Level::Warn,
+                "log_rate",
+                &format!(
+                    "more than {} log records a second; the newest are dropped (max_logs_per_second)",
+                    self.inner.config.max_logs_per_second
+                ),
+            );
+        }
+        let limits = crate::redact::limits();
+        let body = message.map_or_else(
+            || {
+                let mut shown = attributes.clone();
+                self.inner.redactor.finish_map(&mut shown, limits.value);
+                Value::Object(shown).to_string()
+            },
+            |text| util::truncate(&text, limits.body + SLACK),
+        );
         let now = util::now_nanos().to_string();
         let mut list = trace::attributes(&attributes);
         if let Some(list) = list.as_array_mut() {
-            list.extend(self.identity_attributes());
+            let own: Vec<Value> = list.iter().map(|a| a["key"].clone()).collect();
+            list.extend(self.identity_attributes().into_iter().filter(|a| !own.contains(&a["key"])));
         }
         let mut record = json!({
             "timeUnixNano": now,
             "observedTimeUnixNano": now,
             "severityNumber": level.severity(),
             "severityText": level.as_str(),
-            "body": { "stringValue": util::truncate(message, 32 * 1024) },
+            "body": { "stringValue": body },
             "attributes": list,
         });
         if let Some(trace_id) = trace_id {
@@ -1070,70 +1414,228 @@ impl Client {
         if let Some(span_id) = span_id {
             record["spanId"] = json!(span_id);
         }
-        if let Some(record) = hook(&self.inner.diag, &self.opts().before_send_log, record) {
-            self.push(&shared, Kind::Log, record);
+        if let Some(mut record) = hook(&self.inner.diag, &self.opts().before_send_log, record) {
+            self.inner.redactor.finish_otlp(&mut record);
+            if !shared.push_log(record.to_string(), logger) {
+                self.inner.diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+            }
         }
     }
 
     // ---- heartbeats ----
 
-    /// Reports a heartbeat. `run_id` pairs a start with its finish. Never blocks the job.
-    pub fn check_in(&self, token: &str, status: CheckIn, run_id: Option<&str>) {
-        self.ping(token, status, run_id, String::new());
+    /// Reports a heartbeat by its handle (`nightly-sync`), or by its 32-character token.
+    /// `run_id` pairs a start with its finish. Never blocks the job.
+    pub fn check_in(&self, handle: &str, status: CheckIn, run_id: Option<&str>) {
+        let options = CheckInOptions { run_id: run_id.map(str::to_owned), ..CheckInOptions::default() };
+        self.check_in_with(handle, status, &options);
     }
 
-    fn ping(&self, token: &str, status: CheckIn, run_id: Option<&str>, body: String) {
-        let Some(shared) = self.live() else { return };
-        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
-            return self.inner.diag.log(
-                Level::Warn,
-                "heartbeat_token",
-                "check_in: the token is empty or not URL-safe; nothing sent",
-            );
+    /// [`check_in`](Self::check_in) with the run's duration and output, and the monitor config
+    /// that creates or updates the heartbeat.
+    pub fn check_in_with(&self, handle: &str, status: CheckIn, options: &CheckInOptions) {
+        if let Some((shared, request)) = self.ping(handle, status, options) {
+            shared.ping(handle, request);
         }
-        let signal = match status {
-            CheckIn::Ok => String::new(),
-            CheckIn::Start => "/start".into(),
-            CheckIn::Fail => "/fail".into(),
-            CheckIn::Exit(code) => format!("/{code}"),
-        };
-        let query = run_id.map(|r| format!("?rid={}", util::percent_encode(r))).unwrap_or_default();
-        shared.ping(HttpRequest {
-            method: "POST",
-            url: format!("{}/v1/check-ins/{token}{signal}{query}", self.inner.config.host),
-            headers: vec![("Content-Type", "text/plain".into())],
-            body: util::truncate(&body, 10_000).into_bytes(),
-            timeout: Duration::from_millis(self.opts().request_timeout_ms),
-        });
     }
 
-    /// Sends `start`, runs `job`, then `ok`, or `fail` with the error's message. Returns what
-    /// `job` returns; a panic is reported as a failure and passes through.
-    pub fn with_heartbeat<T, E: Display>(&self, token: &str, job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-        let mut beat = Beat::start(self, token);
-        let result = job();
-        beat.finish(result.as_ref().err().map(|e| e.to_string()));
-        result
+    /// The request for one check-in, unless heartbeats are off or this one cannot be sent.
+    fn ping(&self, handle: &str, status: CheckIn, options: &CheckInOptions) -> Option<(Arc<Shared>, HttpRequest)> {
+        if !self.inner.config.heartbeats {
+            return None;
+        }
+        let shared = self.live()?;
+        let diag = &self.inner.diag;
+        if handle.is_empty() {
+            diag.log(Level::Warn, "heartbeat_handle", "check_in: the handle is empty; nothing sent");
+            return None;
+        }
+        let output = options.output.as_deref().map(|output| {
+            let mut output = tail(output, MAX_OUTPUT_BYTES + SLACK).to_owned();
+            self.inner.redactor.string(&mut output);
+            tail(&output, MAX_OUTPUT_BYTES).to_owned()
+        });
+        let timeout = Duration::from_millis(self.opts().request_timeout_ms);
+        let host = &self.inner.config.host;
+        if is_token(handle) {
+            let signal = match status {
+                CheckIn::Ok | CheckIn::Exit(0) => String::new(),
+                CheckIn::Start => "/start".into(),
+                CheckIn::Fail => "/fail".into(),
+                CheckIn::Exit(code) => format!("/{code}"),
+            };
+            let query =
+                options.run_id.as_ref().map(|r| format!("?rid={}", util::percent_encode(r))).unwrap_or_default();
+            let request = HttpRequest {
+                method: "POST",
+                url: format!("{host}/v1/check-ins/{handle}{signal}{query}"),
+                headers: vec![("Content-Type", "text/plain".into())],
+                body: output.unwrap_or_default().into_bytes(),
+                timeout,
+            };
+            return Some((shared, request));
+        }
+        if !self.inner.otlp {
+            diag.log(
+                Level::Warn,
+                "heartbeat_key",
+                "a check-in by handle needs the project's secret key (tsl_sk_...); nothing sent",
+            );
+            return None;
+        }
+        let (status, code) = match status {
+            CheckIn::Start => ("start", None),
+            CheckIn::Ok | CheckIn::Exit(0) => ("ok", None),
+            CheckIn::Fail => ("fail", None),
+            CheckIn::Exit(code) => ("fail", Some(code)),
+        };
+        let (trace_id, span_id) = self.trace_ids();
+        let release = Some(&self.inner.config.release).filter(|r| !r.is_empty());
+        let mut body = json!({ "handle": handle, "status": status, "environment": self.inner.config.environment });
+        let fields = [
+            ("runId", options.run_id.as_ref().map(|v| json!(v))),
+            ("durationMs", options.duration.map(|d| json!(d.as_millis() as u64))),
+            ("exitCode", code.map(|c| json!(c))),
+            ("output", output.map(|o| json!(o))),
+            ("release", release.map(|r| json!(r))),
+            ("traceId", trace_id.map(|t| json!(t))),
+            ("spanId", span_id.map(|s| json!(s))),
+            ("eventId", options.event_id.as_ref().map(|e| json!(e))),
+            ("monitor", options.monitor.as_ref().map(Monitor::json)),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value {
+                body[key] = value;
+            }
+        }
+        let request = HttpRequest {
+            method: "POST",
+            url: format!("{host}/v1/check-ins"),
+            headers: vec![
+                ("Content-Type", "application/json".into()),
+                ("Authorization", format!("Bearer {}", self.inner.config.key)),
+            ],
+            body: body.to_string().into_bytes(),
+            timeout,
+        };
+        Some((shared, request))
+    }
+
+    /// Runs `job` as a unit of work between a `start` and an `ok`, or a `fail` with the error's
+    /// type and message. The error is captured once, tagged `heartbeat.handle` and
+    /// `heartbeat.run_id`, and returned as it was; a panic is reported as a failure and passes
+    /// through. The check-ins never wait on the network.
+    pub fn with_heartbeat<T, E: Display>(&self, handle: &str, job: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        self.beat(handle, None, job)
+    }
+
+    /// [`with_heartbeat`](Self::with_heartbeat), sending `monitor` with the start, so the
+    /// heartbeat exists from the job's first run and follows its schedule when that changes.
+    pub fn with_heartbeat_monitor<T, E: Display>(
+        &self,
+        handle: &str,
+        monitor: &Monitor,
+        job: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.beat(handle, Some(monitor), job)
+    }
+
+    fn beat<T, E: Display>(
+        &self,
+        handle: &str,
+        monitor: Option<&Monitor>,
+        job: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.enter_scope(|| {
+            let mut beat = Beat::start(self, handle, monitor);
+            let result = job();
+            beat.finish(result.as_ref().err());
+            result
+        })
     }
 
     /// The async form of [`with_heartbeat`](Self::with_heartbeat), for scheduled tasks.
-    pub async fn heartbeat<T, E: Display>(&self, token: &str, job: impl Future<Output = Result<T, E>>) -> Result<T, E> {
-        let mut beat = Beat::start(self, token);
-        let result = job.await;
-        beat.finish(result.as_ref().err().map(|e| e.to_string()));
-        result
+    pub fn heartbeat<T, E: Display>(
+        &self,
+        handle: &str,
+        job: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        self.beat_async(handle.to_owned(), None, job)
+    }
+
+    /// The async form of [`with_heartbeat_monitor`](Self::with_heartbeat_monitor).
+    pub fn heartbeat_monitor<T, E: Display>(
+        &self,
+        handle: &str,
+        monitor: &Monitor,
+        job: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        self.beat_async(handle.to_owned(), Some(monitor.clone()), job)
+    }
+
+    fn beat_async<T, E: Display>(
+        &self,
+        handle: String,
+        monitor: Option<Monitor>,
+        job: impl Future<Output = Result<T, E>>,
+    ) -> impl Future<Output = Result<T, E>> {
+        let client = self.clone();
+        self.enter_scope_async(async move {
+            let mut beat = Beat::start(&client, &handle, monitor.as_ref());
+            let result = job.await;
+            beat.finish(result.as_ref().err());
+            result
+        })
+    }
+
+    /// Pings `handle` now and then every `interval` (a minute when `None`, never under 30
+    /// seconds) until [`Heartbeat::stop`] or `close()`, for a worker that has no runs to report.
+    /// Call [`Heartbeat::tick`] from the work loop and a loop that hangs stops the pings. The
+    /// timer never keeps the process alive, and asking twice for one handle gives the same heartbeat.
+    pub fn start_heartbeat(&self, handle: &str, interval: Option<Duration>) -> Heartbeat {
+        let interval = interval.unwrap_or(Duration::from_secs(60)).max(MIN_BEAT);
+        if let Some((shared, request)) = self.ping(handle, CheckIn::Ok, &CheckInOptions::default()) {
+            shared.start_beat(handle, request, interval);
+        }
+        Heartbeat { client: self.clone(), handle: handle.to_owned() }
     }
 
     // ---- lifecycle ----
 
     /// Sends what is queued and waits up to `timeout` (default `shutdown_timeout_ms`). True when
-    /// every record queued at the call was accepted.
+    /// every record and heartbeat queued at the call was accepted. Called from a `before*` hook,
+    /// the logger or the transport it returns `false` at once. In async code use
+    /// [`flush_async`](Self::flush_async): this one blocks the thread.
     pub fn flush(&self, timeout: Option<Duration>) -> bool {
+        if scope::in_callback() || scope::on_sdk_thread() {
+            return false;
+        }
         match self.live() {
             Some(shared) => {
                 shared.flush(timeout.unwrap_or(Duration::from_millis(self.opts().shutdown_timeout_ms)), false)
             }
             None => self.shared().is_none_or(|s| !s.is_stopped()),
+        }
+    }
+
+    /// [`flush`](Self::flush) to await: the sending starts at the call, and no thread of the
+    /// runtime is blocked while it goes on. Resolves to `false` once `timeout` has passed.
+    pub fn flush_async(&self, timeout: Option<Duration>) -> impl Future<Output = bool> + Send + 'static + use<> {
+        let timeout = timeout.unwrap_or(Duration::from_millis(self.opts().shutdown_timeout_ms));
+        if scope::in_callback() || scope::on_sdk_thread() {
+            return Flushing::answered(false);
+        }
+        match self.live() {
+            Some(shared) => shared.flush_async(timeout),
+            None => Flushing::answered(self.shared().is_none_or(|s| !s.is_stopped())),
+        }
+    }
+
+    /// Moves the sender's clock forward, for tests of holds, retries and heartbeats.
+    #[doc(hidden)]
+    pub fn __advance(&self, by: Duration) {
+        if let Some(shared) = self.shared() {
+            shared.advance(by);
         }
     }
 
@@ -1144,6 +1646,9 @@ impl Client {
 
     /// Final flush, then stops for good. Every call returns the first call's outcome.
     pub fn close(&self, timeout: Option<Duration>) -> bool {
+        if scope::in_callback() || scope::on_sdk_thread() {
+            return false;
+        }
         let mut closed = lock(&self.inner.closed);
         if let Some(outcome) = *closed {
             return outcome;
@@ -1286,26 +1791,37 @@ impl Drop for RequestUnit {
     }
 }
 
+/// One run of a job between its `start` and its finish.
 struct Beat {
     client: Client,
-    token: String,
+    handle: String,
     run: String,
+    started: Instant,
     done: bool,
 }
 
 impl Beat {
-    fn start(client: &Client, token: &str) -> Beat {
+    fn start(client: &Client, handle: &str, monitor: Option<&Monitor>) -> Beat {
         let run = util::uuid();
-        client.check_in(token, CheckIn::Start, Some(&run));
-        Beat { client: client.clone(), token: token.to_owned(), run, done: false }
+        client.set_tag("heartbeat.handle", handle);
+        client.set_tag("heartbeat.run_id", &run);
+        let options = CheckInOptions { run_id: Some(run.clone()), monitor: monitor.cloned(), ..Default::default() };
+        client.check_in_with(handle, CheckIn::Start, &options);
+        Beat { client: client.clone(), handle: handle.to_owned(), run, started: Instant::now(), done: false }
     }
 
-    fn finish(&mut self, failure: Option<String>) {
+    fn finish<E: Display>(&mut self, failure: Option<&E>) {
         self.done = true;
-        match failure {
-            None => self.client.check_in(&self.token, CheckIn::Ok, Some(&self.run)),
-            Some(message) => self.client.ping(&self.token, CheckIn::Fail, Some(&self.run), message),
-        }
+        let mut options = CheckInOptions::new().run_id(&self.run).duration(self.started.elapsed());
+        let Some(failure) = failure else {
+            return self.client.check_in_with(&self.handle, CheckIn::Ok, &options);
+        };
+        let name = util::short_type_name::<E>();
+        let message = failure.to_string();
+        let error = Captured::new(vec![error::exception(name, &message)], Stack::Here, "manual");
+        options.event_id = self.client.capture(error, &CallOptions::default());
+        options.output = Some(format!("{name}: {message}"));
+        self.client.check_in_with(&self.handle, CheckIn::Fail, &options);
     }
 }
 
@@ -1314,9 +1830,27 @@ impl Drop for Beat {
         if !self.done {
             let why =
                 if std::thread::panicking() { "the job panicked" } else { "the job was cancelled before it finished" };
-            self.client.ping(&self.token, CheckIn::Fail, Some(&self.run), why.into());
+            let options = CheckInOptions::new().run_id(&self.run).duration(self.started.elapsed()).output(why);
+            self.client.check_in_with(&self.handle, CheckIn::Fail, &options);
         }
     }
+}
+
+/// A crawler, a headless browser or an uptime probe: its requests make no trace.
+fn is_bot(user_agent: &str) -> bool {
+    static BOTS: OnceLock<Vec<String>> = OnceLock::new();
+    let bots = BOTS.get_or_init(|| {
+        let contract: Value = include_str!("../spec/contracts/bot-user-agents.json").parse().unwrap_or_default();
+        contract["substrings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_lowercase)
+            .collect()
+    });
+    let user_agent = user_agent.to_lowercase();
+    bots.iter().any(|bot| user_agent.contains(bot))
 }
 
 const SAFE_HEADERS: [&str; 7] =
@@ -1343,22 +1877,49 @@ const SENSITIVE_HEADER_TERMS: [&str; 19] = [
     "cookie",
 ];
 
-/// The request headers SPEC section 19 lets out: seven safe ones, or with `send_default_pii`
-/// every one, sensitive names filtered.
-fn request_headers(headers: &[(String, String)], pii: bool, redacted: &[String]) -> Map<String, Value> {
+/// The request headers SPEC section 19 lets out: the seven safe ones and those `request_headers`
+/// names, or with `send_default_pii` every one. A sensitive name sends `[Filtered]`, a header
+/// that carries the client's address needs `send_default_pii`, and every value passes redaction.
+fn request_headers(headers: &[(String, String)], opts: &Options, redactor: &Redactor) -> Map<String, Value> {
+    let pii = opts.send_default_pii;
+    let named = |name: &str| opts.request_headers.iter().any(|h| h.eq_ignore_ascii_case(name));
+    let address = |name: &str| name.contains("forwarded") || name.ends_with("-ip") || name.contains("-ip-");
     let headers = headers.iter().map(|(k, v)| (k, k.to_lowercase(), v));
-    let sent = headers.filter(|(_, name, _)| pii || SAFE_HEADERS.contains(&name.as_str())).take(50);
+    let sent = headers
+        .filter(|(_, name, _)| pii || SAFE_HEADERS.contains(&name.as_str()) || (named(name) && !address(name)))
+        .take(50);
     sent.map(|(key, name, value)| {
-        let value = match name.as_str() {
+        let mut value = match name.as_str() {
             "referer" => trace::reduce_url(value),
-            name if SENSITIVE_HEADER_TERMS.iter().any(|t| name.contains(t)) || util::redacted(key, redacted) => {
-                "[Filtered]".into()
-            }
+            name if SENSITIVE_HEADER_TERMS.iter().any(|t| name.contains(t)) || redactor.key(key) => MASK.into(),
             _ => value.clone(),
         };
-        (util::truncate(key, 128), json!(util::truncate(&value, 1024)))
+        redactor.cut(&mut value, 1024);
+        (util::truncate(key, 128), Value::String(value))
     })
     .collect()
+}
+
+/// OTLP attributes as a bounded object; a value is cut to its own limit once it is redacted.
+pub(crate) fn attribute_map(mut value: Value) -> Map<String, Value> {
+    let longest = crate::redact::limits().long_value + SLACK;
+    util::bound(&mut value, crate::redact::limits().depth, longest, crate::redact::limits().attributes);
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Sets `exception.type` and `exception.message`, and returns the body for that error.
+pub(crate) fn exception_attributes(attributes: &mut Map<String, Value>, kind: &str, message: &str) -> String {
+    attributes.insert("exception.type".into(), json!(kind));
+    attributes.insert("exception.message".into(), json!(message));
+    format!("{kind}: {message}")
+}
+
+fn timestamp(call: &CallOptions) -> String {
+    let at = call.timestamp.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    util::iso8601(at.map_or_else(util::now_ms, |d| d.as_millis() as u64))
 }
 
 /// Normalises trait operations as `fixtures/traits.json` says: `(set, set_once, unset, drops)`.
@@ -1424,6 +1985,27 @@ pub(crate) fn traits(
 mod tests {
     use super::*;
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn the_error_valve_caps_one_shape_a_minute() {
+        let client = Client::new(Options::new().max_errors_per_minute(2));
+        let admitted = |shape: &str| client.admit(shape.to_owned());
+        assert!(admitted("a") && admitted("a") && !admitted("a"));
+        assert!(admitted("b"));
+        for other in 0..50 {
+            admitted(&format!("shape {other}"));
+        }
+        assert!(admitted("a"), "a shape forgotten starts over");
+    }
+
+    #[test]
+    fn output_keeps_its_tail_on_a_character() {
+        assert_eq!(tail("héllo", 4), "llo");
+        assert_eq!(tail("abc", 10), "abc");
+        assert!(is_token(TOKEN) && !is_token("nightly-sync") && !is_token(&TOKEN.to_uppercase()));
+    }
+
     #[test]
     fn every_request_names_the_sdk() {
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1440,9 +2022,11 @@ mod tests {
         client.log(Level::Info, "hello", ());
         client.start_span("work", || ());
         client.check_in("nightly", CheckIn::Ok, None);
+        client.check_in(TOKEN, CheckIn::Ok, None);
         assert!(client.flush(Some(Duration::from_secs(5))));
         let seen = lock(&seen);
-        for path in ["/v1/config", "/v1/batch", "/v1/errors", "/v1/logs", "/v1/traces", "/v1/check-ins/nightly"] {
+        let by_token = format!("/v1/check-ins/{TOKEN}");
+        for path in ["/v1/config", "/v1/batch", "/v1/errors", "/v1/logs", "/v1/traces", "/v1/check-ins", &by_token] {
             assert!(seen.iter().any(|(url, _)| url.ends_with(path)), "{path}");
         }
         let want = format!("tasalio-rust/{}", crate::VERSION);
@@ -1456,11 +2040,14 @@ mod tests {
             let Value::Object(input) = &case["in"] else { panic!() };
             let headers: Vec<(String, String)> =
                 input.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect();
-            let redacted: Vec<String> = case["redactedKeys"]
-                .as_array()
-                .map(|a| a.iter().map(|k| k.as_str().unwrap().to_owned()).collect())
-                .unwrap_or_default();
-            let sent = request_headers(&headers, case["sendDefaultPii"] == json!(true), &redacted);
+            let strings = |v: &Value| -> Vec<String> {
+                v.as_array().into_iter().flatten().map(|k| k.as_str().unwrap().to_owned()).collect()
+            };
+            let (redactor, _) = Redactor::new(&strings(&case["redactedKeys"]));
+            let opts = Options::new()
+                .send_default_pii(case["sendDefaultPii"] == json!(true))
+                .request_headers(strings(&case["requestHeaders"]));
+            let sent = request_headers(&headers, &opts, &redactor);
             assert_eq!(Value::Object(sent), case["out"], "{}", case["name"]);
         }
     }
@@ -1479,10 +2066,12 @@ mod tests {
         client.track("signed_up", ());
         client.log(Level::Info, "hello", ());
         client.check_in("nightly", CheckIn::Start, Some("run-1"));
+        client.check_in(TOKEN, CheckIn::Start, Some("run-1"));
         assert!(client.flush(Some(Duration::from_secs(5))));
         let seen = lock(&seen);
-        for path in ["/v1/config", "/v1/batch", "/v1/logs", "/v1/check-ins/nightly/start"] {
-            assert!(seen.iter().any(|(url, _)| url.contains(path)), "{path}");
+        let by_token = format!("/v1/check-ins/{TOKEN}/start?rid=run-1");
+        for path in ["/v1/config", "/v1/batch", "/v1/logs", "/v1/check-ins", &by_token] {
+            assert!(seen.iter().any(|(url, _)| url.ends_with(path)), "{path}");
         }
         for (url, auth) in seen.iter() {
             let want = (!url.contains("/v1/check-ins/")).then(|| "Bearer tsl_sk_test".to_owned());

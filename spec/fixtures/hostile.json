@@ -3,11 +3,11 @@
   "version": 1,
   "$notes": {
     "capability": "As in scenarios.json: common, server, browser. A step may carry its own `capability`, and `js` means the JavaScript SDKs. A step naming a method the SDK does not have is skipped; a case with no runnable step is skipped.",
-    "hostile": "`hostile(kind)` anywhere in args or options is replaced by the SDK's own rendering of that kind (see `kinds`). Where a language has no such value, use the nearest one it has. `error(message)` is a new Error; `rejected(handled)` is a promise that rejects and whose rejection the test has already handled.",
-    "steps": "Every step must return without throwing, whatever it returns. `withScope` and `enterScope` with nested `steps` run them in the callback; with `args` the argument stands in for the callback. `scope` runs its steps on the scope object the client hands out. `withinMs` bounds how long the call may block. `request` and `requestThatThrows` go through each framework adapter the SDK ships.",
-    "options": "Merged over the test's default options. `$runtime` names a condition the test arranges before constructing the client: frozenGlobals (every global the SDK patches is frozen or non-writable), unreachableHost (every send hangs until its deadline). hooks/logger/onError/transport set to `throws` or `allThrow` are callbacks that throw every time they are called.",
+    "hostile": "`hostile(kind)` anywhere in args or options is replaced by the SDK's own rendering of that kind (see `kinds`). Where a language has no such value, use the nearest one it has. `error(message)` is a new Error; `rejected(handled)` is a promise that rejects and whose rejection the test has already handled. `repeat(s,n)` inside a string is s repeated n times.",
+    "steps": "Every step must return without throwing, whatever it returns. `withScope` and `enterScope` with nested `steps` run them in the callback; with `args` the argument stands in for the callback. `scope` runs its steps on the scope object the client hands out. `withinMs` bounds how long the call may block. `request` and `requestThatThrows` go through each framework adapter the SDK ships. `query` runs a statement through each database integration the SDK ships, inside a request.",
+    "options": "Merged over the test's default options. `$runtime` names a condition the test arranges before constructing the client: frozenGlobals (every global the SDK patches is frozen or non-writable), unreachableHost (every send hangs until its deadline), unresolvableHost (name resolution for the ingest host never answers), longUrl (the page's URL is 600 bytes long). hooks/logger/onError/transport set to `throws` or `allThrow` are callbacks that throw every time they are called; hooks set to `reentrant` behave as scenarios.json describes.",
     "host": "Host functions to exercise after the steps, through whatever the SDK wrapped them with, comparing against the unwrapped behaviour: same return, same error, same synchronous-or-asynchronous failure, the original called exactly once. `fetch(invalid)` and `xhr(invalid)` call them with arguments the platform itself rejects or coerces. `errorHandler(levels)` installs a host error handler for one level before the SDK and asserts it is never called for another.",
-    "expect": "As in scenarios.json, plus `logged: {level, count}`: exactly that many lines at that level reached the configured logger."
+    "expect": "As in scenarios.json, plus `logged: {level, count}`: exactly that many lines at that level reached the configured logger. `sideEffects`: how many times any side_effect hook ran. `strictJson`: every request body parses as strict JSON (RFC 8259: no NaN, no Infinity, no lone surrogates). `maxStringBytes: n`: no string in any /v1/batch item is longer than n UTF-8 bytes."
   },
   "kinds": {
     "cycle": "A plain object/array that contains itself two levels down.",
@@ -20,7 +20,10 @@
     "null": "null / undefined.",
     "integer": "The integer 42 where a string is expected.",
     "object": "An empty plain object where a string or callable is expected.",
-    "list_of_null": "A list whose only element is null, where a list of patterns or strings is expected."
+    "list_of_null": "A list whose only element is null, where a list of patterns or strings is expected.",
+    "side_effect": "An instance of a class named SideEffect whose every hook counts a call: getters, toString, toJSON, inspect (JS); __get, __toString, jsonSerialize, __debugInfo (PHP); __repr__, __str__, __getattr__, properties (Python); to_s, inspect, to_json, as_json, method_missing (Ruby); String, Error, MarshalJSON (Go); Display, Debug, Serialize (Rust).",
+    "huge_stack": "An error whose stack, or traceback text, is a single 10 MB line.",
+    "huge_sql": "A 1 MB SQL statement."
   },
   "cases": [
     {
@@ -1849,6 +1852,377 @@
             "error(boom)"
           ],
           "withinMs": 250
+        }
+      ]
+    },
+    {
+      "name": "side_effect as data runs no app code and is sent as its type name",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "checkout_completed",
+            {
+              "v": "hostile(side_effect)"
+            }
+          ]
+        },
+        {
+          "do": "identify",
+          "args": [
+            "user_1",
+            {
+              "v": "hostile(side_effect)"
+            }
+          ]
+        },
+        {
+          "do": "register",
+          "args": [
+            {
+              "v": "hostile(side_effect)"
+            }
+          ]
+        },
+        {
+          "do": "setContext",
+          "args": [
+            "cart",
+            {
+              "v": "hostile(side_effect)"
+            }
+          ]
+        },
+        {
+          "do": "setTag",
+          "args": [
+            "plan",
+            "hostile(side_effect)"
+          ]
+        },
+        {
+          "do": "addBreadcrumb",
+          "args": [
+            {
+              "message": "step",
+              "data": {
+                "v": "hostile(side_effect)"
+              }
+            }
+          ]
+        },
+        {
+          "do": "logger.info",
+          "args": [
+            "line",
+            {
+              "v": "hostile(side_effect)"
+            }
+          ],
+          "capability": "otlp"
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)",
+            {
+              "context": {
+                "v": "hostile(side_effect)"
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sideEffects": 0,
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "checkout_completed",
+              "payload": {
+                "v": {
+                  "pattern": "SideEffect"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a 10 MB single-line stack is cut before it is parsed",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "captureException",
+          "args": [
+            "hostile(huge_stack)"
+          ],
+          "withinMs": 100
+        },
+        {
+          "do": "flush"
+        }
+      ]
+    },
+    {
+      "name": "a 1 MB SQL statement is cut before it is masked",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "query",
+          "args": [
+            "hostile(huge_sql)"
+          ],
+          "withinMs": 100
+        },
+        {
+          "do": "flush"
+        }
+      ]
+    },
+    {
+      "name": "a cut string keeps whole characters",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x",
+            {
+              "note": "repeat(a,254)é"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "payload": {
+                "note": {
+                  "pattern": "^a{254}$"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a log body cut at its limit keeps whole characters",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.info",
+          "args": [
+            "repeat(a,32767)😀"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": {
+                "pattern": "^a{32767}$"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "text that is not valid Unicode is sent with replacement characters",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x",
+            {
+              "note": "hostile(bad_text)"
+            }
+          ]
+        },
+        {
+          "do": "logger.info",
+          "args": [
+            "hostile(bad_text)"
+          ],
+          "capability": "otlp"
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "strictJson": true,
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "payload": {
+                "note": {
+                  "contains": "�"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "values with no JSON form leave a strict JSON body",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x",
+            {
+              "v": "hostile(no_json_form)"
+            }
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)",
+            {
+              "context": {
+                "v": "hostile(no_json_form)"
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "strictJson": true
+      }
+    },
+    {
+      "name": "a page URL over 255 bytes is cut and the event kept",
+      "capability": "browser",
+      "options": {
+        "$runtime": "longUrl"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "x"
+          ]
+        },
+        {
+          "do": "flush",
+          "returns": true
+        }
+      ],
+      "expect": {
+        "maxStringBytes": 255,
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "x"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "hooks that capture and flush neither hang nor recurse",
+      "capability": "common",
+      "options": {
+        "hooks": "reentrant"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "a"
+          ],
+          "withinMs": 250
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ],
+          "withinMs": 250
+        },
+        {
+          "do": "flush",
+          "withinMs": 3000
+        },
+        {
+          "do": "close",
+          "withinMs": 3000
+        }
+      ]
+    },
+    {
+      "name": "close ends within its budget while ingest hangs",
+      "capability": "common",
+      "options": {
+        "$runtime": "unreachableHost",
+        "shutdownTimeoutMs": 500
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "a"
+          ]
+        },
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)"
+          ]
+        },
+        {
+          "do": "close",
+          "withinMs": 600
+        }
+      ]
+    },
+    {
+      "name": "close ends within its budget while name resolution hangs",
+      "capability": "common",
+      "options": {
+        "$runtime": "unresolvableHost",
+        "shutdownTimeoutMs": 500
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "a"
+          ]
+        },
+        {
+          "do": "close",
+          "withinMs": 600
         }
       ]
     }

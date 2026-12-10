@@ -85,6 +85,7 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 | `tracing` | `tracing::layer(&client)`: events become OTLP logs and breadcrumbs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
 | `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
+| `tokio-cron-scheduler` | `scheduler::job(&client, schedule, handle, run)`: a cron job that checks in under its handle and sends its schedule |
 
 Besides the integrations you turn on, the crate has one dependency: `flate2`, the rust-lang
 team's gzip, for request bodies. It is pure Rust and brings `miniz_oxide` and `crc32fast`. HTTP goes
@@ -273,37 +274,81 @@ your server and has no consent switch.
 ## Heartbeats
 
 ```rust,ignore
+use tasalio::Monitor;
+
 // a plain loop
 loop {
-    tasalio.heartbeat("<token>", async { rebuild_index().await }).await?;
+    tasalio.heartbeat("rebuild-index", async { rebuild_index().await }).await?;
     tokio::time::sleep(Duration::from_secs(3600)).await;
 }
 
-// tokio-cron-scheduler
-scheduler.add(Job::new_async("0 0 * * * *", |_, _| Box::pin(async {
-    let _ = tasalio::client().heartbeat("<token>", rebuild_index()).await;
-}))?).await?;
+// a job that creates its own heartbeat and keeps its schedule up to date
+let nightly = Monitor::schedule("0 3 * * *").timezone("Europe/Amsterdam").grace(10);
+tasalio.heartbeat_monitor("nightly-sync", &nightly, sync()).await?;
+
+// tokio-cron-scheduler (feature `tokio-cron-scheduler`): only the jobs you name check in
+let job = tasalio::scheduler::job(&tasalio, "0 0 3 * * *", "nightly-sync", || async { sync().await })?;
+scheduler.add(job).await?;
+
+// a worker with no runs to report: a ping a minute for as long as the loop turns
+let alive = tasalio.start_heartbeat("queue-worker", None);
+loop {
+    work().await;
+    alive.tick();
+}
 ```
 
-`heartbeat` (and `with_heartbeat` for blocking jobs) pings start, then ok or fail with the job's
-error; a job that panics or is dropped pings fail. `check_in` sends one signal yourself; for a child
-process pass `status.into()`, which reports a kill by signal or a code outside 0–255 as fail. Pings
-never make the job wait. The token is a ping's only credential: pings carry no key.
+A heartbeat is named by its handle (`nightly-sync`: lowercase letters, digits, `-` and `_`) and
+sent with the project's secret key; a check-in for a handle Tasalio has not seen creates the
+heartbeat, on the schedule its `Monitor` gives. `heartbeat` (and `with_heartbeat` for blocking
+jobs) checks in start, then ok or fail with the job's error, which is captured once and linked to
+the run; a job that panics or is dropped checks in fail. `check_in` sends one signal yourself, and
+`check_in_with` adds a duration, the run's output (its last 10,000 bytes, redacted) or a monitor.
+For a child process pass `status.into()`: exit code 0 is ok, 1 to 255 a fail with that code, and a
+kill by signal or a code outside that range a plain fail.
+
+Check-ins never make the job wait. They are sent in order, each tried up to three times; a `404`
+means the heartbeat is gone and nothing more is sent for it. At most 100 wait at once. Nothing is
+sent while `environment` is `development`, `dev`, `local`, `test` or `testing`, unless
+`heartbeats(true)`. A 32-character token from Tasalio still works where a handle does, and is its
+only credential: a ping by token carries no key.
 
 ## Flush and close
 
 `flush(timeout)` waits until what is queued is sent and returns `true` when all of it was accepted.
-`close(timeout)` does the same, then refuses new work; the guard calls it on drop. In serverless
-functions (AWS Lambda), call `tasalio.flush(None)` before the handler returns.
-`std::process::exit` skips destructors, so call `tasalio.close(None)` before it. On Linux a forked
-child starts its own sender with an empty queue, and the parent keeps its own. On macOS a threaded
-process cannot safely go on after `fork` without `exec`, with or without the SDK.
+`close(timeout)` does the same, then refuses new work; the guard calls it on drop. In async code
+await `flush_async(timeout)`: it starts sending at the call and blocks no thread of the runtime.
+In serverless functions (AWS Lambda), `tasalio.flush_async(None).await` before the handler
+returns. Called from a `before_*` hook, the logger or the transport, `flush` and `close` return
+`false` at once.
+
+On Linux, macOS and FreeBSD `init` also flushes on `SIGTERM` and `SIGINT`, within
+`shutdown_timeout_ms`, and then lets the signal end the process as it would have (exit status 143
+for `SIGTERM`). It installs nothing over a handler your app already has, and does nothing once your
+app installs its own later (`tokio::signal`, `ctrlc`): call `close` from that handler. Turn it off
+with `handle_signals(false)`. `std::process::exit` skips destructors, so call
+`tasalio.close(None)` before it. On Linux a forked child starts its own sender with an empty
+queue, and the parent keeps its own. On macOS a threaded process cannot safely go on after `fork`
+without `exec`, with or without the SDK.
+
+## Redaction
+
+The SDK filters before anything is queued, after your `before_*` hooks have run. A value under a
+sensitive key (`password`, `token`, `api_key`, `AWSSecretKey` and the rest of the built-in list,
+plus `redacted_keys`) becomes `[Filtered]`. Every string is searched for secrets by shape: bearer
+and basic credentials, URLs with a password, private keys, JSON web tokens, cloud and payment
+keys, card numbers and IBANs that pass their checksum. That covers error messages, source lines,
+breadcrumbs, properties, traits, tags, context, span names and attributes, log bodies and
+attributes, and heartbeat output. Your Tasalio key, `redact_values`, and the value of every
+environment variable with a sensitive name are removed wherever they appear. Request bodies,
+function arguments and local variables are never sent.
 
 ## Options
 
 Every option has a default. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `TASALIO_DEBUG`,
-`TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE` and `TASALIO_TRACES_SAMPLE_RATE` fill
-what the code leaves out; code wins over the environment.
+`TASALIO_RELEASE`, `TASALIO_ENVIRONMENT`, `TASALIO_SERVICE`, `TASALIO_TRACES_SAMPLE_RATE`,
+`TASALIO_LOG_LEVEL`, `TASALIO_MAX_LOGS_PER_SECOND`, `TASALIO_HEARTBEATS` and
+`TASALIO_HANDLE_SIGNALS` fill what the code leaves out; code wins over the environment.
 
 | Option | Default | |
 |---|---|---|
@@ -318,12 +363,24 @@ what the code leaves out; code wins over the environment.
 | `error_sample_rate`, `event_sample_rate`, `traces_sample_rate` | `1.0` | 0 to 1 |
 | `traces_sampler` | | A rate for each root span from its name and attributes, in place of `traces_sample_rate` |
 | `flush_at`, `flush_interval_ms` | `100`, `5000` | Batch size and interval |
-| `max_queue_size` | `1000` | Records kept per endpoint while the host is down; the oldest go first |
-| `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request; `close()` and the flush after a panic |
+| `max_batch_size` | `1000` | Records in one request; halves after a timeout or a reset, and returns after an accepted request |
+| `max_queue_size` | `10000` | Records kept while the host is down: one cap for events, identifies and errors, the same again for logs and spans; the oldest go first |
+| `max_queue_bytes` | 16 MiB | Bytes kept across every queue; spans go first, then logs, then events, errors last |
+| `request_timeout_ms`, `shutdown_timeout_ms` | `10000`, `2000` | One request, from name resolution to the last byte; `close()` and the flush after a panic or a signal |
+| `handle_signals` | `true` | Flush on `SIGTERM` and `SIGINT`, then end as the signal would have (Linux, macOS, FreeBSD) |
+| `heartbeats` | `true`, `false` in development | Send check-ins |
+| `log_level` | `Level::Info` | The lowest level sent as a log, whatever logger it came through; `None` sends none |
+| `max_logs_per_second` | `1000` | Logs sent a second after a burst of ten times that; the rest are dropped and counted. `0` is no limit |
+| `max_errors_per_minute` | `100` | Occurrences of one error sent a minute |
+| `source_context_lines` | `5` | Lines of source around each frame of your code; `0` sends none |
+| `server_name` | none | Sent as `host.name`; the machine's own name is never read |
 | `send_default_pii` | `false` | Send every request header, not only the seven safe ones; names holding `auth`, `token`, `key`, `secret`, `signature`, `cookie` and the like stay `[Filtered]` |
 | `attach_stacktrace` | `false` | A stack on `capture_error`, `capture_message` and tracing errors |
 | `in_app_include`, `in_app_exclude` | | Function path prefixes that are (or are not) your code |
-| `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like |
+| `request_headers` | | Request headers sent with an error beside the seven safe ones; a sensitive name still sends `[Filtered]` |
+| `redacted_keys` | | Keys filtered besides the built-in password, token, cookie and the like: a word, or `/pattern/i` |
+| `redact_values` | | Secrets of 8 bytes or more, removed from every string sent |
+| `redact_env_values` | `true` | Treat the value of every environment variable with a sensitive name as one of `redact_values` |
 | `ignore_errors` | | Errors whose type or message contains one of these are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (as JSON) or return `None` to drop it |
 | `default_integrations` | `true` | The panic hook |

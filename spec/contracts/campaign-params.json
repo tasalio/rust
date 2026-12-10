@@ -1,0 +1,10 @@
+{
+    "$comment": "GENERATED. Query parameters a client SDK reads from the page URL into the event's context before the URL is cut to origin and path. Each is a column of its own.",
+    "params": [
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content"
+    ]
+}

@@ -28,7 +28,10 @@
         "/Cannot redefine property: (?:ethereum|solana)/",
         "/^Non-Error promise rejection captured with value: Object Not Found Matching Id/",
         "/^Blocked a frame with origin/",
-        "/^Loading (?:CSS )?chunk \\d+ failed/"
+        "/__firefox__/",
+        "/__gCrWeb/",
+        "/isolatedAPI\\.contexts\\.topHostname/",
+        "/^No response from target$/"
     ],
     "crawlerUserAgents": [
         "Googlebot",
@@ -44,6 +47,7 @@
         "PetalBot",
         "HeadlessChrome",
         "PhantomJS",
-        "Lighthouse"
+        "Lighthouse",
+        "Tasalio-Uptime"
     ]
 }

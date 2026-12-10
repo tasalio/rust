@@ -88,7 +88,7 @@ pub(crate) fn exceptions(err: &(dyn Error + 'static)) -> Vec<Value> {
 }
 
 pub(crate) fn exception(kind: &str, value: &str) -> Value {
-    json!({ "type": truncate(kind, 256), "value": truncate(value, 8192), "stack": [] })
+    json!({ "type": truncate(kind, 256), "value": truncate(value, 8192 + crate::redact::SLACK), "stack": [] })
 }
 
 /// Frames of a captured backtrace, crash-last, without the panic and capture machinery.
@@ -138,7 +138,7 @@ pub(crate) fn parse(text: &str, opts: &Options) -> Vec<Value> {
                     frame["col"] = json!(col.saturating_sub(1));
                 }
                 if i == 0 || (in_app && deepest_app) {
-                    add_source(&mut frame, file, *line);
+                    add_source(&mut frame, file, *line, opts.source_context_lines);
                 }
             }
             deepest_app &= !in_app;
@@ -181,12 +181,17 @@ fn in_app_file(file: &str) -> bool {
         || file.contains("\\.cargo\\registry\\"))
 }
 
+pub(crate) const MAX_LINE: usize = 256;
+
 type Lines = Option<Arc<Vec<String>>>;
 
 /// Source files read so far, process-wide; at most 64, then it starts over.
 static FILES: Mutex<Option<HashMap<String, Lines>>> = Mutex::new(None);
 
-fn add_source(frame: &mut Value, file: &str, line: u64) {
+fn add_source(frame: &mut Value, file: &str, line: u64, around: usize) {
+    if around == 0 {
+        return;
+    }
     let lines = {
         let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
         let files = files.get_or_insert_with(HashMap::new);
@@ -196,10 +201,13 @@ fn add_source(frame: &mut Value, file: &str, line: u64) {
         files
             .entry(file.to_owned())
             .or_insert_with(|| {
-                if std::fs::metadata(file).ok()?.len() > 1 << 20 {
+                // A FIFO would block the read: regular files only, and none over 2 MB.
+                let meta = std::fs::metadata(file).ok()?;
+                if !meta.is_file() || meta.len() > 2 << 20 {
                     return None;
                 }
-                Some(Arc::new(std::fs::read_to_string(file).ok()?.lines().map(|l| truncate(l, 512)).collect()))
+                let cut = |l: &str| truncate(l, MAX_LINE + crate::redact::SLACK);
+                Some(Arc::new(std::fs::read_to_string(file).ok()?.lines().map(cut).collect()))
             })
             .clone()
     };
@@ -207,8 +215,8 @@ fn add_source(frame: &mut Value, file: &str, line: u64) {
     let index = (line as usize).wrapping_sub(1);
     let Some(current) = lines.get(index) else { return };
     frame["context_line"] = json!(current);
-    frame["pre_context"] = json!(&lines[index.saturating_sub(5)..index]);
-    frame["post_context"] = json!(&lines[index + 1..(index + 6).min(lines.len())]);
+    frame["pre_context"] = json!(&lines[index.saturating_sub(around)..index]);
+    frame["post_context"] = json!(&lines[index + 1..(index + 1 + around).min(lines.len())]);
 }
 
 /// The panic message, whatever was passed to `panic!`.

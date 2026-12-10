@@ -277,6 +277,102 @@
           }
         }
       }
+    },
+    {
+      "name": "optOut drops queued records that carry identity",
+      "capability": "consent",
+      "steps": [
+        {
+          "do": "identify",
+          "args": [
+            "user_1"
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "a"
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "b"
+          ]
+        },
+        {
+          "do": "optOut"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "notSent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "a"
+            }
+          },
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "b"
+            }
+          },
+          {
+            "endpoint": "/v1/batch",
+            "identify": {
+              "user_id": "user_1"
+            }
+          }
+        ],
+        "report": [
+          {
+            "reason": "consent",
+            "category": "event"
+          },
+          {
+            "reason": "consent",
+            "category": "identify",
+            "quantity": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "optIn with cookielessMode never sends the landing page view once",
+      "capability": "consent",
+      "options": {
+        "consent": "pending",
+        "cookielessMode": "never"
+      },
+      "steps": [
+        {
+          "do": "optIn"
+        },
+        {
+          "do": "optIn"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "itemCount": {
+          "/v1/batch": 1
+        },
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "$pageview",
+              "device_id": "any"
+            }
+          }
+        ]
+      }
     }
   ]
 }

@@ -97,8 +97,20 @@ pub struct Options {
     pub(crate) flush_at: usize,
     pub(crate) flush_interval_ms: u64,
     pub(crate) max_queue_size: usize,
+    pub(crate) max_queue_bytes: usize,
+    pub(crate) max_batch_size: usize,
     pub(crate) request_timeout_ms: u64,
     pub(crate) shutdown_timeout_ms: u64,
+    pub(crate) handle_signals: Option<bool>,
+    pub(crate) heartbeats: Option<bool>,
+    pub(crate) log_level: Option<Option<Level>>,
+    pub(crate) max_logs_per_second: Option<u32>,
+    pub(crate) max_errors_per_minute: u32,
+    pub(crate) source_context_lines: usize,
+    pub(crate) server_name: Option<String>,
+    pub(crate) redact_values: Vec<String>,
+    pub(crate) redact_env_values: bool,
+    pub(crate) request_headers: Vec<String>,
     pub(crate) send_default_pii: bool,
     pub(crate) attach_stacktrace: bool,
     pub(crate) in_app_include: Vec<String>,
@@ -139,9 +151,21 @@ impl Default for Options {
             traces_sampler: None,
             flush_at: 100,
             flush_interval_ms: 5000,
-            max_queue_size: 1000,
+            max_queue_size: 10_000,
+            max_queue_bytes: 16 << 20,
+            max_batch_size: 1000,
             request_timeout_ms: 10_000,
             shutdown_timeout_ms: 2000,
+            handle_signals: None,
+            heartbeats: None,
+            log_level: None,
+            max_logs_per_second: None,
+            max_errors_per_minute: 100,
+            source_context_lines: 5,
+            server_name: None,
+            redact_values: Vec::new(),
+            redact_env_values: true,
+            request_headers: Vec::new(),
             send_default_pii: false,
             attach_stacktrace: false,
             in_app_include: Vec::new(),
@@ -212,12 +236,47 @@ setters! {
     flush_at(v: usize) = v;
     /// Default 5000.
     flush_interval_ms(v: u64) = v;
-    /// Records kept per endpoint while the host is down, default 1000; the oldest go first.
+    /// Records kept while the host is down, default 10000: one cap for events, identifies and
+    /// errors, and the same cap again for logs and spans, which never push the others out.
     max_queue_size(v: usize) = v;
-    /// One deadline per request, body included, default 10000.
+    /// Bytes kept across every queue, default 16 MiB; the oldest span goes first, then the
+    /// oldest log, then the oldest event, an error last.
+    max_queue_bytes(v: usize) = v;
+    /// Records in one request, default 1000. Halves after a timeout or a reset, down to 1, and
+    /// returns after an accepted request.
+    max_batch_size(v: usize) = v;
+    /// One deadline per request, from name resolution to the last byte of the answer, default 10000.
     request_timeout_ms(v: u64) = v;
-    /// The whole budget of `close()`, and of the flush after a panic, default 2000.
+    /// The whole budget of `close()`, and of the flush after a panic or a signal, default 2000.
     shutdown_timeout_ms(v: u64) = v;
+    /// `false` leaves `SIGTERM` and `SIGINT` alone (`TASALIO_HANDLE_SIGNALS`); call `close()`
+    /// yourself. Default `true`: [`init`](crate::init) flushes on either, then lets the signal
+    /// do what it would have done. Unix only.
+    handle_signals(v: bool) = Some(v);
+    /// Whether heartbeats are sent (`TASALIO_HEARTBEATS`). Default `true`, and `false` when the
+    /// environment is `development`, `dev`, `local`, `test` or `testing`.
+    heartbeats(v: bool) = Some(v);
+    /// The lowest level sent as a log record, whatever logger it came through
+    /// (`TASALIO_LOG_LEVEL`), default `Level::Info`. `None` sends no logs.
+    log_level(v: impl Into<Option<Level>>) = Some(v.into());
+    /// Log records admitted a second (`TASALIO_MAX_LOGS_PER_SECOND`), default 1000, after a
+    /// burst of ten times that; the newest beyond it are dropped and counted. 0 turns the limit off.
+    max_logs_per_second(v: u32) = Some(v);
+    /// Occurrences of one error sent a minute, default 100.
+    max_errors_per_minute(v: u32) = v;
+    /// Lines of source sent around a frame, default 5; 0 sends none.
+    source_context_lines(v: usize) = v;
+    /// Sent as `host.name`. The machine's own name is never read.
+    server_name(v: impl Into<String>) = Some(v.into());
+    /// Secrets, of 8 bytes or more, replaced with `[Filtered]` in every string sent. The key
+    /// is always one of them.
+    redact_values(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
+    /// `false` stops reading the environment for secrets. Default `true`: the value of every
+    /// variable whose name matches the redaction list is treated like `redact_values`.
+    redact_env_values(v: bool) = v;
+    /// Request headers sent with an error beside the seven safe ones. A sensitive name still
+    /// sends `[Filtered]`, and a client address still needs `send_default_pii`.
+    request_headers(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
     /// Keeps request headers that identify a person (cookies, `Authorization`, client IPs).
     send_default_pii(v: bool) = v;
     /// Captures a stack for `capture_error`, `capture_message` and tracing `ERROR` events.
@@ -228,7 +287,8 @@ setters! {
     in_app_include(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
     /// Function path prefixes that are not your code, such as `my_vendored_sdk::`.
     in_app_exclude(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
-    /// Added to the built-in list of keys whose values become `[Filtered]`.
+    /// Added to the built-in list of keys whose values become `[Filtered]`: words (`plan code`
+    /// matches `planCode` and `plan_code`), or a pattern written `/…/i`.
     redacted_keys(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
     /// Errors whose type or message contains one of these are not sent.
     ignore_errors(v: impl IntoIterator<Item = impl Into<String>>) = strings(v);
@@ -330,11 +390,17 @@ const RELEASE_VARS: [&str; 29] = [
     "BUILD_VCS_NUMBER",
 ];
 
-fn detect_release(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn detect_release(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     RELEASE_VARS.iter().find_map(|name| {
         let value = if *name == "GITHUB_SHA" { pull_request_head(&env).or_else(|| env(name)) } else { env(name) };
-        value.filter(|v| v != name && *v != format!("${name}") && *v != format!("${{{name}}}"))
+        value.filter(|v| v != name && !unexpanded(v))
     })
+}
+
+/// `$NAME` or `${NAME}`: a template the deploy never filled in.
+fn unexpanded(value: &str) -> bool {
+    let name = value.strip_prefix("${").and_then(|v| v.strip_suffix('}')).or_else(|| value.strip_prefix('$'));
+    name.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
 /// On a GitHub Actions pull request, `GITHUB_SHA` is a merge commit; the head is in the event file.
@@ -356,6 +422,11 @@ pub(crate) struct Config {
     pub environment: String,
     pub service: String,
     pub traces_sample_rate: Option<f64>,
+    pub handle_signals: bool,
+    pub heartbeats: bool,
+    /// `None` sends no logs.
+    pub log_level: Option<Level>,
+    pub max_logs_per_second: u32,
     pub opts: Options,
     /// Problems found while resolving, logged once the logger exists.
     pub warnings: Vec<String>,
@@ -394,6 +465,35 @@ impl Config {
         };
         let enabled = flag("TASALIO_ENABLED", opts.enabled, true);
         let debug = flag("TASALIO_DEBUG", opts.debug, false);
+        let handle_signals = flag("TASALIO_HANDLE_SIGNALS", opts.handle_signals, true);
+        let environment =
+            opts.environment.clone().or_else(|| env("TASALIO_ENVIRONMENT")).unwrap_or_else(|| "production".into());
+        let local = ["development", "dev", "local", "test", "testing"].contains(&environment.to_lowercase().as_str());
+        let heartbeats = flag("TASALIO_HEARTBEATS", opts.heartbeats, !local);
+        let log_level = opts.log_level.unwrap_or_else(|| {
+            let Some(raw) = env("TASALIO_LOG_LEVEL") else { return Some(Level::Info) };
+            let level = match raw.to_lowercase().as_str() {
+                "off" => return None,
+                "trace" => Level::Trace,
+                "debug" => Level::Debug,
+                "info" => Level::Info,
+                "warn" | "warning" => Level::Warn,
+                "error" => Level::Error,
+                "fatal" => Level::Fatal,
+                _ => {
+                    warnings.push(format!("TASALIO_LOG_LEVEL={raw} is not a level; using info"));
+                    Level::Info
+                }
+            };
+            Some(level)
+        });
+        let max_logs_per_second = opts.max_logs_per_second.unwrap_or_else(|| {
+            let Some(raw) = env("TASALIO_MAX_LOGS_PER_SECOND") else { return 1000 };
+            raw.parse().unwrap_or_else(|_| {
+                warnings.push(format!("TASALIO_MAX_LOGS_PER_SECOND={raw} is not a whole number; using 1000"));
+                1000
+            })
+        });
         let traces_sample_rate = opts.traces_sample_rate.or_else(|| {
             let raw = env("TASALIO_TRACES_SAMPLE_RATE")?;
             let rate = raw.parse::<f64>().ok().filter(|r| (0.0..=1.0).contains(r));
@@ -421,13 +521,13 @@ impl Config {
             enabled,
             debug,
             release,
-            environment: opts
-                .environment
-                .clone()
-                .or_else(|| env("TASALIO_ENVIRONMENT"))
-                .unwrap_or_else(|| "production".into()),
+            environment,
             service,
             traces_sample_rate,
+            handle_signals,
+            heartbeats,
+            log_level,
+            max_logs_per_second,
             opts,
             warnings,
         }
@@ -456,10 +556,16 @@ impl Diag {
         }
     }
 
+    /// A logger that calls back into the SDK is not written to again from inside itself.
     fn write(&self, level: Level, message: &str) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &self.logger {
-            Some(logger) => logger(level, message),
-            None => default_log(level, message),
+        if crate::scope::in_logger() {
+            return;
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::scope::logging(|| match &self.logger {
+                Some(logger) => logger(level, message),
+                None => default_log(level, message),
+            })
         }));
     }
 
@@ -547,6 +653,22 @@ mod tests {
         ]));
         assert_eq!(from(vars).as_deref(), Some("head"));
         let _ = std::fs::remove_file(event);
+    }
+
+    #[test]
+    fn release_fixture() {
+        let fixture: Value = include_str!("../spec/fixtures/release.json").parse().unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert!(cases.len() >= 15);
+        for case in cases {
+            let vars = case["env"].as_object().cloned().unwrap_or_default();
+            let read = |name: &str| {
+                vars.get(name).and_then(Value::as_str).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+            };
+            let option = case["options"]["release"].as_str().map(str::to_owned);
+            let release = option.or_else(|| detect_release(read));
+            assert_eq!(release.as_deref(), case["release"].as_str(), "{}", case["name"]);
+        }
     }
 
     #[test]

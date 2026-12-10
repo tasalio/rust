@@ -24,6 +24,7 @@ tracing = ["dep:tracing", "dep:tracing-subscriber"]
 anyhow = ["dep:anyhow"]
 eyre = ["dep:eyre"]
 reqwest-middleware = ["dep:reqwest", "dep:reqwest-middleware", "dep:http"]
+tokio-cron-scheduler = ["dep:tokio-cron-scheduler"]
 
 [dependencies]
 # Gzip for request bodies: the rust-lang team's crate, pure Rust by default.
@@ -43,6 +44,7 @@ tracing-subscriber = { version = "0.3", optional = true, default-features = fals
 anyhow = { version = "1", optional = true }
 eyre = { version = "0.6", optional = true }
 reqwest-middleware = { version = "0.5", optional = true, default-features = false }
+tokio-cron-scheduler = { version = "0.15", optional = true, default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "net"] }
@@ -55,6 +57,8 @@ axum = { version = "0.8", default-features = false, features = ["matched-path", 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 anyhow = "1"
+# The `{pattern}` matcher of the spec's fixtures.
+regex-lite = "0.1"
 
 [package.metadata.docs.rs]
 all-features = true

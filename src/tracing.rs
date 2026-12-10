@@ -1,5 +1,6 @@
-//! A `tracing-subscriber` layer: events at `INFO` and above become OTLP logs and breadcrumbs,
-//! spans become traces, and an `ERROR` event with an error field is also captured as an error.
+//! A `tracing-subscriber` layer: events at `log_level` and above become OTLP logs, those at
+//! `INFO` and above breadcrumbs, spans become traces, and an `ERROR` event with an error field
+//! is also captured as an error. An event without a message sends its fields as the body.
 //! `otel.name`, `otel.kind` and `otel.status_code` on a span set its name, kind and status, as in
 //! `tracing-opentelemetry`.
 //!
@@ -20,13 +21,16 @@ use ::tracing::{Event, Subscriber, span};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 
+/// A field is cut to its own limit once it is redacted; until then it is kept this long.
+const LONGEST: usize = 16_384 + crate::redact::SLACK;
+
 thread_local! {
     /// The contexts an entered span replaced on this thread, restored when it exits.
     static ENTERED: std::cell::RefCell<Vec<Vec<Entry>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The layer for `client`. Events below `INFO` are not sent; spans of every level are, as far as
-/// the subscriber's filter lets them through and the trace is sampled.
+/// The layer for `client`. Events below `Options::log_level` are not sent; spans of every level
+/// are, as far as the subscriber's filter lets them through and the trace is sampled.
 pub fn layer(client: &Client) -> TasalioLayer {
     TasalioLayer { client: client.clone(), logs: true, breadcrumbs: true }
 }
@@ -88,7 +92,7 @@ fn kind(name: &str) -> Option<u8> {
 
 impl Visit for Fields {
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.put(field, json!(util::truncate(value, 2048)));
+        self.put(field, json!(util::truncate(value, LONGEST)));
     }
     fn record_i64(&mut self, field: &Field, value: i64) {
         self.put(field, json!(value));
@@ -104,17 +108,17 @@ impl Visit for Fields {
     }
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
         self.error.get_or_insert_with(|| error::exceptions(value));
-        self.put(field, json!(util::truncate(&value.to_string(), 2048)));
+        self.put(field, json!(util::truncate(&value.to_string(), LONGEST)));
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.put(field, json!(util::truncate(&format!("{value:?}"), 2048)));
+        self.put(field, json!(util::truncate(&format!("{value:?}"), LONGEST)));
     }
 }
 
-/// The SDK's own threads (hyper and reqwest log there) and the panic hook, which must not
-/// feed back into the SDK.
+/// The SDK's own threads (hyper and reqwest log there), its own messages on their way through
+/// the app's logger, and the panic hook: none of them feed back into the SDK.
 fn ours() -> bool {
-    crate::scope::on_sdk_thread() || crate::scope::in_panic_hook()
+    crate::scope::on_sdk_thread() || crate::scope::in_logger() || crate::scope::in_panic_hook()
 }
 
 fn level(level: &::tracing::Level) -> Level {
@@ -128,12 +132,8 @@ fn level(level: &::tracing::Level) -> Level {
 }
 
 impl TasalioLayer {
-    fn scrubbed(&self, attributes: Map<String, Value>) -> Map<String, Value> {
-        util::span_attributes(Value::Object(attributes), &self.client.inner.config.opts.redacted_keys)
-    }
-
     fn apply(&self, fields: Fields, data: &mut SpanData) {
-        data.attributes.extend(self.scrubbed(fields.attributes));
+        data.attributes.extend(fields.attributes);
         if let Some(name) = fields.name {
             data.name = name;
         }
@@ -165,7 +165,7 @@ where
         let name = fields.name.take().unwrap_or_else(|| attrs.metadata().name().to_owned());
         let mut data = match parent {
             Some(child) => SpanData { name, ..child },
-            None => self.client.begin_span(name, INTERNAL, || self.scrubbed(std::mem::take(&mut fields.attributes))),
+            None => self.client.begin_span(name, INTERNAL, || std::mem::take(&mut fields.attributes)),
         };
         data.sampled &= live;
         if data.sampled {
@@ -205,16 +205,14 @@ where
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
         let level = level(meta.level());
-        if level < Level::Info
-            || (level < Level::Error && !self.logs && !self.breadcrumbs)
-            || meta.target().starts_with("tasalio")
-            || ours()
-        {
+        let client = &self.client;
+        let logs = self.logs && client.logs_at(level);
+        let breadcrumbs = self.breadcrumbs && level >= Level::Info;
+        if (level < Level::Error && !logs && !breadcrumbs) || meta.target().starts_with("tasalio") || ours() {
             return;
         }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        let message = fields.message.clone().unwrap_or_default();
         let span = ctx.event_span(event);
         let ids = span.as_ref().and_then(|s| {
             let mut ext = s.extensions_mut();
@@ -222,19 +220,29 @@ where
             data.error |= level >= Level::Error && !data.ok;
             Some((Some(data.trace_id.clone()), Some(data.span_id.clone())))
         });
-        let client = &self.client;
         let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
-        if self.logs {
-            client.log_record(
-                level,
-                &message,
-                util::properties(Value::Object(fields.attributes), &client.inner.config.opts.redacted_keys),
-                trace_id,
-                span_id,
-            );
-        }
-        if self.breadcrumbs {
+        let mut attributes = fields.attributes;
+        let first = fields.error.as_ref().and_then(|chain| chain.first());
+        let message = match (fields.message, first) {
+            (Some(message), _) => Some(message),
+            (None, Some(first)) => {
+                let (kind, value) = (first["type"].as_str().unwrap_or("Error"), first["value"].as_str().unwrap_or(""));
+                Some(crate::client::exception_attributes(&mut attributes, kind, value))
+            }
+            (None, None) => None,
+        };
+        if breadcrumbs {
+            let message = message.clone().unwrap_or_else(|| Value::Object(attributes.clone()).to_string());
             client.add_breadcrumb(json!({ "category": meta.target(), "message": message, "level": level.as_str() }));
+        }
+        if logs {
+            if let Some(file) = meta.file() {
+                attributes.insert("code.file.path".into(), json!(file));
+            }
+            if let Some(line) = meta.line() {
+                attributes.insert("code.line.number".into(), json!(line));
+            }
+            client.log_record(level, message, attributes, trace_id, span_id, Some(meta.target()));
         }
         if level >= Level::Error {
             let exceptions = match (fields.error, fields.error_text) {

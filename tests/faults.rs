@@ -12,6 +12,7 @@ use tasalio::{CheckIn, Client, Level, Options};
 use tower::{Layer, Service, ServiceExt};
 
 const REQUESTS: usize = 300;
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
 async fn handler(req: Request<()>) -> Result<Response<()>, Infallible> {
     let client = tasalio::client();
@@ -78,16 +79,16 @@ fn a_full_queue_drops_the_oldest_and_never_blocks() {
 fn close_sends_a_heartbeat_queued_while_another_was_on_the_wire() {
     let stub = Stub::start(Mode::Pause(300));
     let client = Client::new(Options::new().key("tsl_sk_test").host(&stub.url).logger(|_, _| {}));
-    client.check_in("nightly", CheckIn::Start, None);
+    client.check_in(TOKEN, CheckIn::Start, None);
     let on_the_wire = || stub.seen.lock().unwrap().iter().any(|(line, _)| line.contains("/start "));
     while !on_the_wire() {
         std::thread::sleep(Duration::from_millis(5));
     }
-    client.check_in("nightly", CheckIn::Ok, None);
+    client.check_in(TOKEN, CheckIn::Ok, None);
     assert!(client.close(Some(Duration::from_secs(5))));
     let lines: Vec<String> = stub.seen.lock().unwrap().iter().map(|(line, _)| line.clone()).collect();
-    assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly/start ")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.starts_with("POST /v1/check-ins/nightly HTTP")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with(&format!("POST /v1/check-ins/{TOKEN}/start "))), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with(&format!("POST /v1/check-ins/{TOKEN} HTTP"))), "{lines:?}");
 }
 
 #[test]
@@ -102,19 +103,19 @@ fn at_most_100_heartbeats_wait_and_the_newest_are_dropped() {
             .host("http://ingest.test")
             .logger(move |_, message| said.lock().unwrap().push(message.to_owned()))
             .transport(move |req: tasalio::HttpRequest| {
-                if req.url.contains("/v1/check-ins/") {
+                if req.url.contains("/v1/check-ins") {
                     log.lock().unwrap().push(req.url);
                     drop(door.lock().unwrap());
                 }
                 tasalio::HttpResponse { status: 202, ..Default::default() }
             }),
     );
-    client.check_in("nightly", CheckIn::Start, Some("on-the-wire"));
+    client.check_in(TOKEN, CheckIn::Start, Some("on-the-wire"));
     while sent.lock().unwrap().is_empty() {
         std::thread::sleep(Duration::from_millis(5));
     }
     for i in 0..150 {
-        client.check_in("nightly", CheckIn::Ok, Some(&i.to_string()));
+        client.check_in(TOKEN, CheckIn::Ok, Some(&i.to_string()));
     }
     drop(held);
     assert!(client.close(Some(Duration::from_secs(5))));

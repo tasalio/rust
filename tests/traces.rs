@@ -1,6 +1,7 @@
 //! Trace ids for log lines, the `tracing` layer's switches and `otel.*` fields, span attributes and
 //! a trace carried into a job.
 
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use tasalio::{Client, HttpResponse, Options, Value, json};
 use tracing_subscriber::{filter::LevelFilter, prelude::*};
@@ -10,11 +11,19 @@ struct Sent {
     spans: Arc<Mutex<Vec<Value>>>,
     logs: Arc<Mutex<Vec<Value>>>,
     errors: Arc<Mutex<Vec<Value>>>,
+    /// Spans as they left: redaction runs after the hooks the other lists are filled by.
+    wire: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Sent {
     fn spans(&self) -> Vec<Value> {
         self.spans.lock().unwrap().clone()
+    }
+
+    fn sent_span(&self, client: &Client, name: &str) -> Value {
+        assert!(client.flush(None));
+        let wire = self.wire.lock().unwrap();
+        wire.iter().find(|s| s["name"] == json!(name)).cloned().unwrap_or_else(|| panic!("no span {name} was sent"))
     }
 
     fn span(&self, name: &str) -> Value {
@@ -34,7 +43,20 @@ fn client() -> (Client, Sent) {
     let options = Options::new()
         .key("tsl_sk_test")
         .host("http://ingest.test")
-        .transport(|_| HttpResponse { status: 202, ..Default::default() })
+        .transport({
+            let wire = sent.wire.clone();
+            move |request| {
+                let mut body = String::new();
+                let _ = flate2::read::GzDecoder::new(&request.body[..]).read_to_string(&mut body);
+                let body: Value = body.parse().unwrap_or_default();
+                for resource in body["resourceSpans"].as_array().into_iter().flatten() {
+                    for scope in resource["scopeSpans"].as_array().into_iter().flatten() {
+                        wire.lock().unwrap().extend(scope["spans"].as_array().cloned().unwrap_or_default());
+                    }
+                }
+                HttpResponse { status: 202, ..Default::default() }
+            }
+        })
         .before_send_span(keep(&sent.spans))
         .before_send_log(keep(&sent.logs))
         .before_send(keep(&sent.errors));
@@ -129,7 +151,7 @@ async fn start_span_takes_attributes() {
     let (client, sent) = client();
     client.start_span_with("work", json!({ "queue": "mail", "password": "hunter2" }), || ());
     client.start_span_async_with("async work", json!({ "attempt": 2 }), async {}).await;
-    let work = sent.span("work");
+    let work = sent.sent_span(&client, "work");
     assert_eq!(attribute(&work, "queue"), Some(json!({ "stringValue": "mail" })));
     assert_eq!(attribute(&work, "password"), Some(json!({ "stringValue": "[Filtered]" })));
     assert_eq!(attribute(&sent.span("async work"), "attempt"), Some(json!({ "intValue": "2" })));
@@ -168,7 +190,7 @@ fn a_span_keeps_its_own_identity_and_filters_the_rest() {
         client.set_user(Some("scoped"));
         client.start_span_with("step", json!({ "session.id": "s2", "user.id": "own", "api_key": "k" }), || ())
     });
-    let (job, step) = (sent.span("job"), sent.span("step"));
+    let (job, step) = (sent.sent_span(&client, "job"), sent.sent_span(&client, "step"));
     let values = |span: &Value, key: &str| -> Vec<Value> {
         span["attributes"]
             .as_array()

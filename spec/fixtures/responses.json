@@ -2,12 +2,12 @@
   "$comment": "Status + body + headers → what the SDK must do. This table is the transport, and getting one row wrong is a data-loss bug: treating 503 as success drops a batch the server never stored. Actions: drop (accepted, or permanently refused: forget it) | retry (keep, back off) | split (halve and resend) | hold (pause categories) | shutdown (stop sending entirely) | degrade (change a setting, retry once).",
   "$notes": {
     "categories": "A hold starts from the endpoint's own categories: /v1/batch is ['event','identify'], /v1/errors is ['error']. X-RateLimit-Categories may narrow that set to the categories it names; it never widens it. A header naming nothing the endpoint governs is ignored, and the endpoint's categories are held.",
-    "headers": "Retry-After is delta-seconds or an HTTP-date. X-RateLimit-Categories is `<seconds>:<cat>;<cat>`; when its seconds part is missing or zero, Retry-After sets the wait. With neither, the wait is the local escalating schedule.",
+    "headers": "Retry-After is delta-seconds or an HTTP-date. X-RateLimit-Categories is `<seconds>:<cat>;<cat>`; when its seconds part is missing or zero, Retry-After sets the wait. With neither, the wait is the local escalating schedule. Either header holds for one hour at most; only a monthly cap holds longer.",
     "monthly": "A monthly cap holds for the server's Retry-After, but never longer than six hours at a time: a customer who upgrades mid-month starts sending again within hours instead of weeks, and one refused request every six hours costs nothing. Absent a Retry-After, hold six hours.",
-    "success": "Any 2xx is an acceptance. 202 is what ingest sends; a proxy may answer 200 or 204, and treating those as failures resends accepted data.",
-    "redirects": "Never follow a redirect: a client may re-send the body and the key to wherever it points. A 3xx means the endpoint is misconfigured; stop sending and say so.",
+    "success": "Any 2xx is an acceptance. 202 is what ingest sends; a proxy may answer 200 or 204, and treating those as failures resends accepted data. A response whose Content-Type is text/html is never ingest's, whatever its status: it comes from a captive portal or a proxy, and is a network failure.",
+    "redirects": "Never follow a redirect: a client may re-send the body and the key to wherever it points. In a backend a 3xx means the endpoint is misconfigured: stop sending and say so. A client runtime meets one far more often from a captive portal, so there it is a network failure.",
     "bodyShapes": "Two 400s come from the pre-controller listener and use {\"message\": ...}; everything else uses {\"error\": ...}. Read `error ?? message`.",
-    "fields": "`endpoint` defaults to /v1/batch. `wait` is seconds, or \"escalating\" for the local schedule. `categories` is the final held set. `source` says who produces the response: server (asserted against the real server), proxy, or network. A header value `<<now+Ns as HTTP-date>>` is rendered as the HTTP-date N seconds after the test's clock."
+    "fields": "`endpoint` defaults to /v1/batch. `wait` is seconds, \"escalating\" for the local schedule, or \"network\": keep the queue, use none of the retry budget, and try again after the next network change, return to the foreground or page load, or after five minutes, whichever comes first; an explicit flush does not lift it. `categories` is the final held set. `source` says who produces the response: server (asserted against the real server), proxy, or network. `client` replaces `action` and `wait` in client runtimes. `fault` names the mock ingest fault mode that plays the row, with `ms` as the mock takes it; `status` is then what the SDK sees, 0 for no answer. A header value `<<now+Ns as HTTP-date>>` is rendered as the HTTP-date N seconds after the test's clock."
   },
   "cases": [
     {
@@ -76,6 +76,7 @@
       "status": 307,
       "body": null,
       "action": "shutdown",
+      "client": { "action": "retry", "wait": "network" },
       "why": "Following it would forward the key and the body to another origin. The endpoint is misconfigured; stop and surface it once."
     },
     {
@@ -315,6 +316,146 @@
       "action": "retry",
       "wait": "escalating",
       "why": "A timed-out request whose response never arrived is a failure even if the server stored it: event_id makes the resend safe."
+    },
+    {
+      "name": "captive portal page with 200",
+      "source": "network",
+      "status": 200,
+      "headers": { "Content-Type": "text/html; charset=utf-8" },
+      "body": "<html><body>Sign in to the hotel Wi-Fi</body></html>",
+      "action": "retry",
+      "wait": "network",
+      "why": "Ingest never answers HTML. Dropping the batch here loses it to a hotel login page."
+    },
+    {
+      "name": "captive portal redirect",
+      "source": "network",
+      "status": 302,
+      "headers": { "Location": "http://portal.example/login" },
+      "body": null,
+      "action": "shutdown",
+      "client": { "action": "retry", "wait": "network" },
+      "why": "A phone or a laptop on a portal must not stop sending for the life of the process."
+    },
+    {
+      "name": "proxy error page with 403",
+      "source": "proxy",
+      "status": 403,
+      "headers": { "Content-Type": "text/html" },
+      "body": "<html><body>Access denied by policy</body></html>",
+      "action": "retry",
+      "wait": "network",
+      "why": "A 403 stops sending only when ingest said it, with its JSON envelope."
+    },
+    {
+      "name": "request timeout",
+      "source": "proxy",
+      "status": 408,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "Retried like 503: a proxy gave up waiting for the body, so nothing was stored."
+    },
+    {
+      "name": "Retry-After of a year on 503",
+      "source": "proxy",
+      "status": 503,
+      "body": null,
+      "headers": { "Retry-After": "31536000" },
+      "action": "retry",
+      "wait": 3600,
+      "why": "A misconfigured proxy must not park the queue for a year. One hour at most."
+    },
+    {
+      "name": "Retry-After of a year on 429",
+      "source": "proxy",
+      "status": 429,
+      "body": { "error": "rate_limited" },
+      "headers": { "Retry-After": "31536000" },
+      "action": "hold",
+      "wait": 3600,
+      "categories": ["event", "identify"]
+    },
+    {
+      "name": "category header of three years",
+      "source": "proxy",
+      "status": 429,
+      "body": { "error": "rate_limited" },
+      "headers": { "X-RateLimit-Categories": "99999999:event" },
+      "action": "hold",
+      "wait": 3600,
+      "categories": ["event"]
+    },
+    {
+      "name": "ingest never answers",
+      "source": "network",
+      "fault": "hang",
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "The request ends at requestTimeoutMs. In a client runtime the next batch is half the size."
+    },
+    {
+      "name": "a response one byte at a time",
+      "source": "network",
+      "fault": "drip",
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "One deadline covers the whole request. A timeout per socket read never fires while a byte arrives every second."
+    },
+    {
+      "name": "headers, then a body that never ends",
+      "source": "network",
+      "fault": "headers-then-stall",
+      "status": 202,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "A body that never finishes is a timeout, so a failure, even after a 202 status line. event_id makes the resend safe."
+    },
+    {
+      "name": "a connection reset before any response byte",
+      "source": "network",
+      "fault": "reset",
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "On a new connection this is an ordinary network failure. In a client runtime the next batch is half the size."
+    },
+    {
+      "name": "a kept-alive connection closed while idle",
+      "source": "network",
+      "fault": "close-idle-sockets",
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": 0,
+      "why": "A reused connection that resets or ends before any response byte is retried once, at once, on a new connection, inside the same deadline and outside the retry budget. NAT timeouts and frozen serverless functions do this daily."
+    },
+    {
+      "name": "an answer that is not HTTP",
+      "source": "network",
+      "fault": "garbage",
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "Unparseable bytes are a network failure, never a success."
+    },
+    {
+      "name": "a connection accepted slowly",
+      "source": "network",
+      "fault": "slow-accept",
+      "ms": 15000,
+      "status": 0,
+      "body": null,
+      "action": "retry",
+      "wait": "escalating",
+      "why": "Name resolution and connecting count toward the request's one deadline."
     }
   ]
 }

@@ -6,7 +6,15 @@ mod client;
 mod error;
 mod json;
 mod options;
+mod pattern;
+mod redact;
 mod scope;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
+    not(target_arch = "mips"),
+    not(target_arch = "mips64")
+))]
+mod signals;
 mod trace;
 mod transport;
 mod util;
@@ -17,12 +25,16 @@ pub mod actix;
 pub mod hyper;
 #[cfg(feature = "reqwest-middleware")]
 pub mod reqwest;
+#[cfg(feature = "tokio-cron-scheduler")]
+pub mod scheduler;
 #[cfg(feature = "tower")]
 pub mod tower;
 #[cfg(feature = "tracing")]
 pub mod tracing;
 
-pub use client::{CallOptions, CheckIn, Client, Outgoing};
+pub use client::{CallOptions, CheckIn, CheckInOptions, Client, Heartbeat, Monitor, Outgoing};
+#[doc(hidden)]
+pub use json::__json;
 pub use json::{Map, ParseError, ToJson, Value};
 pub use options::{Level, Options, SamplingContext};
 pub use scope::ScopeFuture;
@@ -36,7 +48,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 /// This crate's version, sent as `$lib_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The SDK spec version this crate implements.
-pub const SPEC: &str = "1.4.0";
+pub const SPEC: &str = "1.5.0";
 
 static GLOBAL: RwLock<Option<Client>> = RwLock::new(None);
 
@@ -66,7 +78,8 @@ impl Drop for Guard {
     }
 }
 
-/// Builds the global client, reachable with [`client()`], and installs the panic hook.
+/// Builds the global client, reachable with [`client()`], and installs the panic hook and, on
+/// Linux, macOS and FreeBSD, the `SIGTERM` and `SIGINT` flush (`Options::handle_signals`).
 /// A second call warns and returns the first client, in a guard that does not close it. Once
 /// that client is closed, a call builds a new one.
 pub fn init(options: Options) -> Guard {
@@ -79,6 +92,14 @@ pub fn init(options: Options) -> Guard {
     let client = Client::new(options);
     if client.inner.config.opts.default_integrations {
         install_panic_hook();
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
+        not(target_arch = "mips"),
+        not(target_arch = "mips64")
+    ))]
+    if client.inner.config.handle_signals && client.shared().is_some() {
+        signals::watch(&client);
     }
     *GLOBAL.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
     Guard(client, true)

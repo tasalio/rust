@@ -1,12 +1,15 @@
-//! The background sender: four queues, one thread, and the response table of spec section 15.
+//! The background sender: four queues and the heartbeat pings, one thread, and the response
+//! table of spec section 15.
 
-use crate::Value;
 use crate::options::{Diag, Level, Transport};
 use crate::util;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// One HTTP request the SDK wants made.
@@ -135,8 +138,13 @@ const PATHS: [&str; 4] = ["/v1/batch", "/v1/errors", "/v1/logs", "/v1/traces"];
 const CATEGORIES: [&[&str]; 4] = [&["event", "identify"], &["error"], &["log"], &["span"]];
 const MAX_ITEMS: [usize; 4] = [1000, 50, 1000, 1000];
 const MAX_BODY_BYTES: usize = 5_242_880;
+/// The longest a `Retry-After` or `X-RateLimit-Categories` may hold; only a monthly cap holds longer.
+const MAX_HOLD: u64 = 3600;
 const MONTHLY_HOLD: u64 = 21_600;
+/// How long to leave alone a host that answered with a page instead of ingest's JSON.
+const NETWORK_HOLD: u64 = 300;
 const MAX_PINGS: usize = 100;
+const MAX_PING_ATTEMPTS: u32 = 3;
 const MAX_ATTEMPTS: u32 = 10;
 const MAX_NETWORK_ATTEMPTS: u32 = 3;
 
@@ -149,40 +157,208 @@ struct Entry {
     json: String,
     attempts: u32,
     later: Option<Later>,
+    /// The logger a log record came through, its OTLP scope.
+    logger: Option<Box<str>>,
+}
+
+/// One heartbeat ping. They leave in the order they were made: a finish never passes its start.
+struct Ping {
+    seq: u64,
+    /// The handle or token, to stop pinging one the server does not know.
+    monitor: String,
+    request: HttpRequest,
+    attempts: u32,
+}
+
+/// A heartbeat from `start_heartbeat`: pinged when due, and once it was ever ticked, only when
+/// ticked since the last ping.
+struct Beat {
+    monitor: String,
+    request: HttpRequest,
+    interval: Duration,
+    due: Instant,
+    ticked: Option<bool>,
+}
+
+/// A flush's answer, for a thread that waits and for a future that is polled.
+#[derive(Default)]
+pub(crate) struct Answer {
+    done: Mutex<(Option<bool>, Option<Waker>)>,
+    arrived: Condvar,
+}
+
+impl Answer {
+    fn resolve(&self, value: bool) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if done.0.is_none() {
+            done.0 = Some(value);
+            self.arrived.notify_all();
+            if let Some(waker) = done.1.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) =
+            self.arrived.wait_timeout_while(done, timeout, |d| d.0.is_none()).unwrap_or_else(|e| e.into_inner());
+        done.0.unwrap_or(false)
+    }
+}
+
+/// A flush that is awaited: `false` once `timeout` passes, without a thread blocked meanwhile.
+pub(crate) struct Flushing(Arc<Answer>);
+
+impl Flushing {
+    fn new(answer: Arc<Answer>, timeout: Duration) -> Flushing {
+        timer().schedule(Instant::now() + timeout, &answer);
+        Flushing(answer)
+    }
+
+    pub(crate) fn answered(value: bool) -> Flushing {
+        let answer = Arc::new(Answer::default());
+        answer.resolve(value);
+        Flushing(answer)
+    }
+}
+
+impl Future for Flushing {
+    type Output = bool;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+        match done.0 {
+            Some(value) => Poll::Ready(value),
+            None => {
+                done.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// One thread for the whole process answers the awaited flushes that ran out of time. It starts
+/// with the first of them and sleeps while there is none.
+struct Timer {
+    due: Mutex<Vec<(Instant, Weak<Answer>)>>,
+    wake: Condvar,
+}
+
+fn timer() -> Arc<Timer> {
+    static TIMER: Mutex<Option<(u32, Arc<Timer>)>> = Mutex::new(None);
+    let made = util::per_process(&TIMER, || {
+        let timer = Arc::new(Timer { due: Mutex::default(), wake: Condvar::new() });
+        let worker = timer.clone();
+        let spawned = std::thread::Builder::new().name("tasalio-timer".into()).spawn(move || {
+            crate::scope::mark_sdk_thread();
+            worker.run()
+        });
+        spawned.ok().map(|_| timer)
+    });
+    made.unwrap_or_else(|| Arc::new(Timer { due: Mutex::default(), wake: Condvar::new() }))
+}
+
+impl Timer {
+    fn schedule(&self, at: Instant, answer: &Arc<Answer>) {
+        self.due.lock().unwrap_or_else(|e| e.into_inner()).push((at, Arc::downgrade(answer)));
+        self.wake.notify_one();
+    }
+
+    fn run(&self) {
+        let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            due.retain(|(at, answer)| match answer.upgrade() {
+                Some(answer) if *at <= now => {
+                    answer.resolve(false);
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            });
+            due = match due.iter().map(|(at, _)| *at).min() {
+                Some(next) => {
+                    let left = next.saturating_duration_since(now);
+                    self.wake.wait_timeout(due, left).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => self.wake.wait(due).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
 }
 
 struct Flush {
     lower: u64,
     upto: u64,
+    /// Pings made before the flush, which it waits for.
+    pings: u64,
     failed: bool,
-    reply: SyncSender<bool>,
+    /// The sender has gone over the queues since the flush was asked for.
+    passed: bool,
+    answer: Arc<Answer>,
+}
+
+struct Hold {
+    until: Instant,
+    strikes: u32,
+    /// Set by the local schedule alone: a flush the app asks for tries again at once.
+    local: bool,
+}
+
+/// What sending cost, for `client_report.overhead`.
+#[derive(Default)]
+struct Overhead {
+    queue_high_water: usize,
+    requests: u64,
+    bytes_raw: u64,
+    bytes_sent: u64,
 }
 
 #[derive(Default)]
 struct State {
     queues: [VecDeque<Entry>; 4],
-    pings: VecDeque<HttpRequest>,
+    /// Bytes queued, as serialised.
+    bytes: usize,
+    pings: VecDeque<Ping>,
+    ping_seq: u64,
+    /// When the ping at the front is tried again.
+    ping_retry: Option<Instant>,
+    /// Handles and tokens the server answered 404 for.
+    gone: HashSet<String>,
+    refused_config: HashSet<String>,
+    beats: Vec<Beat>,
     next_seq: u64,
     /// The lowest seq of the chunk being sent, which is out of its queue meanwhile.
     sending: Option<u64>,
     reports: BTreeMap<(&'static str, &'static str), u64>,
+    overhead: Overhead,
     flushes: Vec<Flush>,
-    holds: HashMap<&'static str, (Instant, u32)>,
+    holds: HashMap<&'static str, Hold>,
+    /// Records in one request per endpoint, halved after a timeout or a reset.
+    batch: [Option<usize>; 4],
+    /// Added to the clock, by the tests.
+    skew: Duration,
     stopped: bool,
     closing: bool,
     exited: bool,
 }
 
 impl State {
-    fn held(&self, endpoint: usize) -> bool {
-        let now = Instant::now();
-        CATEGORIES[endpoint].iter().any(|c| self.holds.get(c).is_some_and(|(until, _)| *until > now))
+    fn now(&self) -> Instant {
+        Instant::now() + self.skew
     }
 
-    /// Holds the categories; an active longer hold is kept.
+    fn held(&self, endpoint: usize) -> bool {
+        let now = self.now();
+        CATEGORIES[endpoint].iter().any(|c| self.holds.get(c).is_some_and(|hold| hold.until > now))
+    }
+
+    /// Holds the categories; an active longer hold is kept. `seconds` 0 is the local schedule,
+    /// and with `floor`, for a retry, the wait is never shorter than that schedule.
     fn hold(&mut self, categories: &[&'static str], seconds: u64, floor: bool) {
+        let now = self.now();
         for category in categories {
-            let (until, strikes) = self.holds.get(category).copied().unwrap_or((Instant::now(), 0));
+            let (until, strikes) = self.holds.get(category).map_or((now, 0), |hold| (hold.until, hold.strikes));
             let server = Duration::from_secs(seconds.min(MONTHLY_HOLD));
             let local = schedule(strikes + 1);
             let wait = if floor {
@@ -192,7 +368,8 @@ impl State {
             } else {
                 local
             };
-            self.holds.insert(category, (until.max(Instant::now() + wait), strikes + 1));
+            let hold = Hold { until: until.max(now + wait), strikes: strikes + 1, local: floor && seconds == 0 };
+            self.holds.insert(category, hold);
         }
     }
 
@@ -206,16 +383,73 @@ impl State {
         }
     }
 
+    fn pop(&mut self, endpoint: usize) -> Option<Entry> {
+        let entry = self.queues[endpoint].pop_front()?;
+        self.bytes -= entry.json.len();
+        Some(entry)
+    }
+
     fn requeue(&mut self, endpoint: usize, chunk: Vec<Entry>) {
         for entry in chunk.into_iter().rev() {
+            self.bytes += entry.json.len();
             self.queues[endpoint].push_front(entry);
         }
+    }
+
+    /// Drops the oldest of `endpoint`, counted as an overflow. False when it is empty.
+    fn evict(&mut self, endpoint: usize) -> bool {
+        let Some(old) = self.pop(endpoint) else { return false };
+        self.discard([old], "queue_overflow");
+        true
+    }
+
+    /// Makes room for `size` more bytes of `kind`: the oldest span goes first, then the oldest
+    /// log, then the oldest event, an error only when nothing else is left. A log or a span never
+    /// pushes out anything else. False when there is no room to make.
+    fn make_room(&mut self, kind: Kind, size: usize, max_bytes: usize) -> bool {
+        let telemetry = kind.endpoint() >= LOGS;
+        while self.bytes + size > max_bytes {
+            let freed = self.evict(TRACES)
+                || self.evict(LOGS)
+                || (!telemetry && (self.evict(BATCH) || (kind == Kind::Error && self.evict(ERRORS))));
+            if !freed {
+                return false;
+            }
+        }
+        true
     }
 
     fn record(&mut self, reason: &'static str, category: &'static str, quantity: u64) {
         if quantity > 0 {
             *self.reports.entry((reason, category)).or_default() += quantity;
         }
+    }
+
+    /// Queues the pings of the heartbeats that are due.
+    fn beat(&mut self) {
+        let now = self.now();
+        let mut due = Vec::new();
+        for beat in self.beats.iter_mut().filter(|b| b.due <= now) {
+            if beat.ticked != Some(false) {
+                due.push((beat.monitor.clone(), beat.request.clone()));
+            }
+            beat.ticked = beat.ticked.map(|_| false);
+            beat.due = now + beat.interval;
+        }
+        for (monitor, request) in due {
+            self.ping(monitor, request);
+        }
+    }
+
+    /// False when 100 pings already wait: the newest is dropped, since dropping the oldest would
+    /// send finishes whose start was lost.
+    fn ping(&mut self, monitor: String, request: HttpRequest) -> bool {
+        if self.pings.len() >= MAX_PINGS {
+            return false;
+        }
+        self.ping_seq += 1;
+        self.pings.push_back(Ping { seq: self.ping_seq, monitor, request, attempts: 0 });
+        true
     }
 }
 
@@ -234,10 +468,12 @@ pub(crate) struct Sender {
     pub(crate) flush_at: usize,
     pub(crate) interval: Duration,
     pub(crate) max_queue: usize,
+    pub(crate) max_queue_bytes: usize,
+    pub(crate) max_batch: usize,
     /// Request-level `context` for /v1/batch and /v1/errors, as JSON.
     pub(crate) context: String,
-    /// The OTLP resource, as JSON.
-    pub(crate) resource: String,
+    /// The OTLP resource; the sender adds its own `process.pid`.
+    pub(crate) resource: Map<String, Value>,
     pub(crate) diag: Arc<Diag>,
 }
 
@@ -245,6 +481,7 @@ pub(crate) struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     pub(crate) cfg: Sender,
+    resource: String,
     pub(crate) remote: std::sync::RwLock<Option<Value>>,
 }
 
@@ -258,7 +495,10 @@ impl Shared {
     pub(crate) fn start(cfg: Sender, remote: Option<Option<Value>>) -> Arc<Shared> {
         let fetch_config = remote.is_none();
         let remote = std::sync::RwLock::new(remote.flatten());
-        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), cfg, remote });
+        let mut resource = cfg.resource.clone();
+        resource.insert("process.pid".into(), crate::json!(std::process::id()));
+        let resource = crate::json!({ "attributes": crate::trace::attributes(&resource) }).to_string();
+        let shared = Arc::new(Shared { state: Mutex::default(), wake: Condvar::new(), cfg, resource, remote });
         let worker = Arc::clone(&shared);
         let spawned = std::thread::Builder::new().name("tasalio-sender".into()).spawn(move || {
             crate::scope::mark_sdk_thread();
@@ -281,15 +521,20 @@ impl Shared {
 
     /// Queues one serialised record. False when the sender has stopped or is closing.
     pub(crate) fn push(&self, kind: Kind, json: String) -> bool {
-        self.enqueue(kind, json, None)
+        self.enqueue(kind, json, None, None)
+    }
+
+    /// Queues a log record that came through `logger`.
+    pub(crate) fn push_log(&self, json: String, logger: Option<&str>) -> bool {
+        self.enqueue(Kind::Log, json, None, logger.map(Box::from))
     }
 
     /// Queues a record the sender thread finishes before sending it.
     pub(crate) fn push_later(&self, kind: Kind, later: Later) -> bool {
-        self.enqueue(kind, String::new(), Some(later))
+        self.enqueue(kind, String::new(), Some(later), None)
     }
 
-    fn enqueue(&self, kind: Kind, json: String, later: Option<Later>) -> bool {
+    fn enqueue(&self, kind: Kind, json: String, later: Option<Later>, logger: Option<Box<str>>) -> bool {
         let mut st = self.lock();
         if st.stopped || st.closing {
             return false;
@@ -297,24 +542,34 @@ impl Shared {
         let endpoint = kind.endpoint();
         let seq = st.next_seq;
         st.next_seq += 1;
-        st.queues[endpoint].push_back(Entry { seq, kind, json, attempts: 0, later });
-        while st.queues[endpoint].len() > self.cfg.max_queue {
-            let Some(old) = st.queues[endpoint].pop_front() else { break };
-            st.discard([old], "queue_overflow");
+        // Logs and spans share one cap, events, identifies and errors another: neither pushes the other out.
+        let (first, second) = if endpoint >= LOGS { (TRACES, LOGS) } else { (BATCH, ERRORS) };
+        while st.queues[first].len() + st.queues[second].len() >= self.cfg.max_queue {
+            if !(st.evict(first) || st.evict(second)) {
+                break;
+            }
         }
+        if !st.make_room(kind, json.len(), self.cfg.max_queue_bytes) {
+            st.record("queue_overflow", kind.category(), 1);
+            return true;
+        }
+        st.bytes += json.len();
+        st.queues[endpoint].push_back(Entry { seq, kind, json, attempts: 0, later, logger });
+        let queued = st.queues.iter().map(VecDeque::len).sum();
+        st.overhead.queue_high_water = st.overhead.queue_high_water.max(queued);
         if st.queues[endpoint].len() >= self.cfg.flush_at {
             self.wake.notify_one();
         }
         true
     }
 
-    pub(crate) fn ping(&self, request: HttpRequest) {
+    /// Queues a heartbeat ping for `monitor`, a handle or a token.
+    pub(crate) fn ping(&self, monitor: &str, request: HttpRequest) {
         let mut st = self.lock();
-        if st.closing {
+        if st.closing || st.stopped || st.gone.contains(monitor) {
             return;
         }
-        // The newest is dropped: dropping the oldest would send finishes whose start was lost.
-        if st.pings.len() >= MAX_PINGS {
+        if !st.ping(monitor.to_owned(), request) {
             drop(st);
             return self.cfg.diag.log(
                 Level::Warn,
@@ -322,87 +577,153 @@ impl Shared {
                 &format!("a heartbeat ping was dropped: {MAX_PINGS} are already waiting to be sent"),
             );
         }
-        st.pings.push_back(request);
         self.wake.notify_one();
+    }
+
+    /// Starts pinging `monitor` every `interval`, the first time at once. False when it already is.
+    pub(crate) fn start_beat(&self, monitor: &str, request: HttpRequest, interval: Duration) -> bool {
+        let mut st = self.lock();
+        if st.closing || st.stopped || st.beats.iter().any(|b| b.monitor == monitor) {
+            return false;
+        }
+        let due = st.now();
+        st.beats.push(Beat { monitor: monitor.to_owned(), request, interval, due, ticked: None });
+        st.beat();
+        self.wake.notify_one();
+        true
+    }
+
+    pub(crate) fn tick_beat(&self, monitor: &str) {
+        if let Some(beat) = self.lock().beats.iter_mut().find(|b| b.monitor == monitor) {
+            beat.ticked = Some(true);
+        }
+    }
+
+    pub(crate) fn stop_beat(&self, monitor: &str) {
+        self.lock().beats.retain(|b| b.monitor != monitor);
+    }
+
+    /// Moves the sender's clock forward, for the tests: holds, retries and heartbeats run on it.
+    pub(crate) fn advance(&self, by: Duration) {
+        let mut st = self.lock();
+        let target = st.skew + by;
+        while let Some(due) = st.beats.iter().map(|b| b.due).min().filter(|due| *due <= Instant::now() + target) {
+            st.skew = st.skew.max(due.saturating_duration_since(Instant::now()));
+            st.beat();
+        }
+        st.skew = target;
+        self.wake.notify_all();
     }
 
     pub(crate) fn record(&self, reason: &'static str, category: &'static str, quantity: u64) {
         self.lock().record(reason, category, quantity);
     }
 
+    /// Asks for what is queued now to be sent. `Err` is the answer when the sender has exited.
+    fn ask(&self, close: bool) -> Result<Arc<Answer>, bool> {
+        let mut st = self.lock();
+        if st.exited {
+            return Err(!st.stopped && st.queues.iter().all(VecDeque::is_empty));
+        }
+        // What only the local schedule holds is tried again at once; a wait the server set stays.
+        let now = st.now();
+        st.holds.values_mut().filter(|hold| hold.local).for_each(|hold| hold.until = now);
+        let upto = st.next_seq;
+        let lower = st.queues.iter().filter_map(|q| q.front().map(|e| e.seq)).chain(st.sending).min().unwrap_or(upto);
+        let answer = Arc::new(Answer::default());
+        let pings = st.ping_seq + 1;
+        st.flushes.push(Flush { lower, upto, pings, failed: false, passed: false, answer: answer.clone() });
+        st.closing |= close;
+        self.wake.notify_one();
+        Ok(answer)
+    }
+
     /// True when every record queued at the call was accepted within `timeout`.
     pub(crate) fn flush(&self, timeout: Duration, close: bool) -> bool {
-        let (tx, rx) = sync_channel(1);
-        {
-            let mut st = self.lock();
-            if st.exited {
-                return !st.stopped && st.queues.iter().all(VecDeque::is_empty);
-            }
-            let upto = st.next_seq;
-            let lower =
-                st.queues.iter().filter_map(|q| q.front().map(|e| e.seq)).chain(st.sending).min().unwrap_or(upto);
-            st.flushes.push(Flush { lower, upto, failed: false, reply: tx });
-            st.closing |= close;
-            self.wake.notify_one();
+        match self.ask(close) {
+            Ok(answer) => answer.wait(timeout),
+            Err(outcome) => outcome,
         }
-        rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    /// [`flush`](Self::flush) for async code: nothing waits on a thread.
+    pub(crate) fn flush_async(&self, timeout: Duration) -> Flushing {
+        match self.ask(false) {
+            Ok(answer) => Flushing::new(answer, timeout),
+            Err(outcome) => Flushing::answered(outcome),
+        }
     }
 
     fn run(&self) {
-        let mut tick = Instant::now();
+        let mut tick = self.lock().now();
         loop {
-            let (flushes, pings, closing, bound) = {
+            let (closing, bound) = {
                 let mut st = self.lock();
                 loop {
+                    let now = st.now();
                     let full = st.queues.iter().any(|q| q.len() >= self.cfg.flush_at);
-                    if !st.flushes.is_empty() || st.closing || !st.pings.is_empty() || full {
-                        break;
-                    }
-                    let left = self.cfg.interval.saturating_sub(tick.elapsed());
-                    if left.is_zero() {
+                    let ping = (!st.pings.is_empty()).then(|| st.ping_retry.unwrap_or(now));
+                    let beat = st.beats.iter().map(|b| b.due).min();
+                    let next = [ping, beat, Some(tick + self.cfg.interval)].into_iter().flatten().min();
+                    let left = next.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+                    if st.flushes.iter().any(|f| !f.passed) || st.closing || full || left.is_zero() {
                         break;
                     }
                     st = self.wake.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
                 }
-                (st.flushes.len(), std::mem::take(&mut st.pings), st.closing, st.next_seq)
+                st.beat();
+                st.flushes.iter_mut().for_each(|f| f.passed = true);
+                (st.closing, st.next_seq)
             };
             self.cfg.diag.write_later();
             self.finish_later();
-            for ping in pings {
-                self.send_ping(ping);
-            }
-            if tick.elapsed() >= self.cfg.interval || flushes > 0 || closing {
-                tick = Instant::now();
-            }
+            self.send_pings(closing);
+            let (now, asked) = {
+                let st = self.lock();
+                (st.now(), !st.flushes.is_empty())
+            };
             let mut sent_batch = false;
-            for endpoint in [ERRORS, BATCH, LOGS, TRACES] {
-                sent_batch |= self.drain(endpoint, bound) && endpoint <= ERRORS;
-            }
-            if !sent_batch {
-                self.send_report();
+            if now >= tick + self.cfg.interval || asked || closing || self.full() {
+                tick = now;
+                for endpoint in [ERRORS, BATCH, LOGS, TRACES] {
+                    sent_batch |= self.drain(endpoint, bound) && endpoint <= ERRORS;
+                }
+                if !sent_batch {
+                    self.send_report();
+                }
             }
             let mut st = self.lock();
-            // A heartbeat queued while this pass was sending goes out before a flush answers or the sender exits.
-            if !st.pings.is_empty() {
+            // What was queued while this pass was sending goes out before the sender exits.
+            if st.closing && !closing {
                 continue;
             }
-            let flushes: Vec<Flush> = st.flushes.drain(..flushes).collect();
-            for flush in flushes {
+            let waiting = st.pings.front().map_or(u64::MAX, |p| p.seq);
+            let (ready, later): (Vec<Flush>, Vec<Flush>) =
+                std::mem::take(&mut st.flushes).into_iter().partition(|f| f.passed && (closing || waiting >= f.pings));
+            st.flushes = later;
+            for flush in ready {
                 let pending = st.queues.iter().flatten().any(|e| (flush.lower..flush.upto).contains(&e.seq));
-                let _ = flush.reply.try_send(!flush.failed && !pending && !st.stopped);
+                flush.answer.resolve(!flush.failed && !pending && !st.stopped && waiting >= flush.pings);
             }
             if st.closing {
                 for endpoint in 0..4 {
                     let left = std::mem::take(&mut st.queues[endpoint]);
                     st.discard(left, "send_error");
                 }
+                st.bytes = 0;
+                st.beats.clear();
+                st.pings.clear();
                 for flush in std::mem::take(&mut st.flushes) {
-                    let _ = flush.reply.try_send(!flush.failed && !st.stopped);
+                    flush.answer.resolve(!flush.failed && !st.stopped);
                 }
                 st.exited = true;
                 return;
             }
         }
+    }
+
+    fn full(&self) -> bool {
+        self.lock().queues.iter().any(|q| q.len() >= self.cfg.flush_at)
     }
 
     /// Runs the work queued with [`push_later`](Self::push_later), outside the lock.
@@ -412,17 +733,28 @@ impl Shared {
         for (seq, job) in jobs {
             let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok().flatten();
             let mut st = self.lock();
-            let queue = &mut st.queues[ERRORS];
+            let room =
+                json.as_ref().is_some_and(|json| st.make_room(Kind::Error, json.len(), self.cfg.max_queue_bytes));
+            let Some(at) = st.queues[ERRORS].iter().position(|e| e.seq == seq) else { continue };
             match json {
-                Some(json) => queue.iter_mut().filter(|e| e.seq == seq).for_each(|e| e.json = json.clone()),
-                None => queue.retain(|e| e.seq != seq),
+                Some(json) if room => {
+                    st.bytes += json.len();
+                    st.queues[ERRORS][at].json = json;
+                }
+                Some(_) => {
+                    let dropped = st.queues[ERRORS].remove(at);
+                    st.discard(dropped, "queue_overflow");
+                }
+                None => {
+                    st.queues[ERRORS].remove(at);
+                }
             }
         }
     }
 
     /// Sends what is queued for one endpoint below `bound`. True when a request was made.
     fn drain(&self, endpoint: usize, bound: u64) -> bool {
-        let mut limit = MAX_ITEMS[endpoint];
+        let mut split = usize::MAX;
         let mut sent = false;
         loop {
             let chunk: Vec<Entry> = {
@@ -430,6 +762,7 @@ impl Shared {
                 if st.stopped || st.held(endpoint) {
                     break;
                 }
+                let limit = st.batch[endpoint].unwrap_or(self.cfg.max_batch).min(MAX_ITEMS[endpoint]).min(split).max(1);
                 let (mut chunk, mut bytes) = (Vec::new(), 0);
                 while let Some(e) = st.queues[endpoint].front() {
                     let size = e.json.len() + 1;
@@ -440,7 +773,7 @@ impl Shared {
                         break;
                     }
                     bytes += size;
-                    chunk.extend(st.queues[endpoint].pop_front());
+                    chunk.extend(st.pop(endpoint));
                 }
                 st.sending = chunk.first().map(|e| e.seq);
                 chunk
@@ -452,8 +785,8 @@ impl Shared {
             let outcome = self.send_chunk(endpoint, chunk);
             self.lock().sending = None;
             match outcome {
-                Outcome::Done => limit = MAX_ITEMS[endpoint],
-                Outcome::Split(n) => limit = n,
+                Outcome::Done => split = usize::MAX,
+                Outcome::Split(n) => split = n,
                 Outcome::Stop => break,
             }
         }
@@ -486,59 +819,97 @@ impl Shared {
 
     #[allow(clippy::type_complexity)]
     fn body(&self, endpoint: usize, chunk: &[Entry]) -> (String, Vec<((&'static str, &'static str), u64)>) {
-        let join = |kinds: &[Kind]| {
-            chunk.iter().filter(|c| kinds.contains(&c.kind)).map(|c| c.json.as_str()).collect::<Vec<_>>().join(",")
+        let size = chunk.iter().map(|c| c.json.len() + 1).sum::<usize>() + self.cfg.context.len() + 256;
+        let mut body = String::with_capacity(size);
+        let join = |body: &mut String, kinds: &[Kind]| {
+            let mut first = true;
+            for entry in chunk.iter().filter(|c| kinds.contains(&c.kind)) {
+                if !std::mem::take(&mut first) {
+                    body.push(',');
+                }
+                body.push_str(&entry.json);
+            }
         };
-        let resource = &self.cfg.resource;
-        let scope = format!(r#"{{"name":"tasalio-rust","version":"{}"}}"#, crate::VERSION);
+        let resource = &self.resource;
+        let own = format!(r#"{{"name":"tasalio-rust","version":"{}"}}"#, crate::VERSION);
         match endpoint {
             LOGS => {
-                let records = join(&[Kind::Log]);
-                return (
-                    format!(
-                        r#"{{"resourceLogs":[{{"resource":{resource},"scopeLogs":[{{"scope":{scope},"logRecords":[{records}]}}]}}]}}"#
-                    ),
-                    Vec::new(),
-                );
+                body.push_str(&format!(r#"{{"resourceLogs":[{{"resource":{resource},"scopeLogs":["#));
+                for (i, group) in chunk.chunk_by(|a, b| a.logger == b.logger).enumerate() {
+                    let scope = match &group[0].logger {
+                        Some(logger) => format!(r#"{{"name":{}}}"#, Value::String(logger.to_string())),
+                        None => own.clone(),
+                    };
+                    body.push_str(&format!(r#"{}{{"scope":{scope},"logRecords":["#, if i > 0 { "," } else { "" }));
+                    for (j, entry) in group.iter().enumerate() {
+                        if j > 0 {
+                            body.push(',');
+                        }
+                        body.push_str(&entry.json);
+                    }
+                    body.push_str("]}");
+                }
+                body.push_str("]}]}");
+                return (body, Vec::new());
             }
             TRACES => {
-                let spans = join(&[Kind::Span]);
-                return (
-                    format!(
-                        r#"{{"resourceSpans":[{{"resource":{resource},"scopeSpans":[{{"scope":{scope},"spans":[{spans}]}}]}}]}}"#
-                    ),
-                    Vec::new(),
-                );
+                body.push_str(&format!(
+                    r#"{{"resourceSpans":[{{"resource":{resource},"scopeSpans":[{{"scope":{own},"spans":["#
+                ));
+                join(&mut body, &[Kind::Span]);
+                body.push_str("]}]}]}");
+                return (body, Vec::new());
             }
             _ => {}
         }
-        let taken: Vec<_> = self.lock().reports.iter().map(|(k, v)| (*k, *v)).collect();
-        let report = if taken.is_empty() {
-            String::new()
+        if endpoint == ERRORS {
+            body.push_str(r#"{"errors":["#);
+            join(&mut body, &[Kind::Error]);
+            body.push(']');
         } else {
+            body.push_str(r#"{"batch":["#);
+            join(&mut body, &[Kind::Event]);
+            body.push(']');
+            if chunk.iter().any(|c| c.kind == Kind::Identify) {
+                body.push_str(r#","identify":["#);
+                join(&mut body, &[Kind::Identify]);
+                body.push(']');
+            }
+        }
+        body.push_str(&format!(r#","sent_at":"{}","context":{}"#, util::iso8601(util::now_ms()), self.cfg.context));
+        let st = self.lock();
+        let taken: Vec<_> = st.reports.iter().map(|(k, v)| (*k, *v)).collect();
+        if !taken.is_empty() {
             let discarded: Vec<Value> = taken
                 .iter()
                 .map(|((reason, category), quantity)| {
                     crate::json!({"reason": reason, "category": category, "quantity": quantity})
                 })
                 .collect();
-            format!(r#","client_report":{{"discarded":{}}}"#, Value::Array(discarded))
-        };
-        let items = if endpoint == ERRORS {
-            format!(r#""errors":[{}]"#, join(&[Kind::Error]))
-        } else {
-            let identify = join(&[Kind::Identify]);
-            let identify = if identify.is_empty() { String::new() } else { format!(r#","identify":[{identify}]"#) };
-            format!(r#""batch":[{}]{identify}"#, join(&[Kind::Event]))
-        };
-        (format!(r#"{{{items},"context":{}{report}}}"#, self.cfg.context), taken)
+            let cost = &st.overhead;
+            let overhead = crate::json!({
+                "queue_high_water": cost.queue_high_water,
+                "requests": cost.requests,
+                "bytes_raw": cost.bytes_raw,
+                "bytes_sent": cost.bytes_sent,
+            });
+            body.push_str(&format!(
+                r#","client_report":{{"discarded":{},"overhead":{overhead}}}"#,
+                Value::Array(discarded)
+            ));
+        }
+        body.push('}');
+        (body, taken)
     }
 
+    /// One deadline covers the request from here: compressing it counts.
     fn post(&self, endpoint: usize, body: String) -> HttpResponse {
+        let started = Instant::now();
         let mut headers = vec![
             ("Content-Type", "application/json".to_owned()),
             ("Authorization", format!("Bearer {}", self.cfg.key)),
         ];
+        let raw = body.len() as u64;
         let body = if body.len() > 1024 && !PLAIN.load(Ordering::Relaxed) {
             headers.push(("Content-Encoding", "gzip".to_owned()));
             let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -547,19 +918,26 @@ impl Shared {
         } else {
             body.into_bytes()
         };
+        {
+            let mut st = self.lock();
+            st.overhead.requests += 1;
+            st.overhead.bytes_raw += raw;
+            st.overhead.bytes_sent += body.len() as u64;
+        }
         self.call(HttpRequest {
             method: "POST",
             url: format!("{}{}", self.cfg.host, PATHS[endpoint]),
             headers,
             body,
-            timeout: self.cfg.timeout,
+            timeout: self.cfg.timeout.saturating_sub(started.elapsed()),
         })
     }
 
     fn call(&self, mut request: HttpRequest) -> HttpResponse {
         request.headers.push(("User-Agent", USER_AGENT.to_owned()));
         let transport = &self.cfg.transport;
-        let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| transport(request)));
+        let response =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::scope::callback(|| transport(request))));
         let response = response.unwrap_or_else(|_| {
             self.cfg.diag.log(Level::Warn, "transport", "the transport panicked; treated as no answer");
             HttpResponse::default()
@@ -581,11 +959,14 @@ impl Shared {
             return;
         }
         st.stopped = true;
+        st.beats.clear();
+        st.pings.clear();
         if discard {
             for endpoint in 0..4 {
                 let all = std::mem::take(&mut st.queues[endpoint]);
                 st.discard(all, "send_error");
             }
+            st.bytes = 0;
         }
         drop(st);
         self.cfg.diag.log(Level::Error, "shutdown", message);
@@ -613,6 +994,7 @@ impl Shared {
                     for category in CATEGORIES[endpoint] {
                         st.holds.remove(category);
                     }
+                    st.batch[endpoint] = None;
                     let refused = rejected(endpoint, &chunk, &json);
                     st.discard(chunk.into_iter().filter(|e| refused.contains(&e.seq)), "invalid");
                     drop(st);
@@ -666,13 +1048,31 @@ impl Shared {
                     }
                     return Outcome::Stop;
                 }
+                Decision::NotIngest => {
+                    st.hold(CATEGORIES[endpoint], NETWORK_HOLD, false);
+                    st.requeue(endpoint, chunk);
+                    drop(st);
+                    diag.log(
+                        Level::Warn,
+                        "not_ingest",
+                        &format!(
+                            "{} was answered by something that is not ingest ({status}), a captive portal or a proxy; what is queued is kept and tried again in five minutes",
+                            PATHS[endpoint]
+                        ),
+                    );
+                    return Outcome::Stop;
+                }
                 Decision::Retry(wait) => {
-                    if endpoint >= LOGS && inline_retries < 2 && !st.stopped {
+                    if endpoint >= LOGS && inline_retries < 2 && !st.stopped && !st.closing {
                         inline_retries += 1;
                         drop(st);
                         let pause = Duration::from_millis(200 << inline_retries).max(Duration::from_secs(wait));
                         std::thread::sleep(pause.min(Duration::from_secs(2)));
                         continue;
+                    }
+                    if status == 0 {
+                        // A timeout or a reset: half as much has a better chance on a slow link.
+                        st.batch[endpoint] = Some((chunk.len() / 2).max(1));
                     }
                     let mut attempts = 0;
                     for entry in &mut chunk {
@@ -713,10 +1113,75 @@ impl Shared {
         }
     }
 
-    fn send_ping(&self, request: HttpRequest) {
-        let status = self.call(request).status;
-        if !(200..300).contains(&status) {
-            self.cfg.diag.log(Level::Warn, "heartbeat", &format!("a heartbeat ping failed ({status})"));
+    /// Sends the waiting pings in order. One that fails for the network or the server's own
+    /// fault is tried three times, a second and then two apart, before the next one goes.
+    fn send_pings(&self, closing: bool) {
+        loop {
+            let ping = {
+                let mut st = self.lock();
+                if st.ping_retry.is_some_and(|at| at > st.now()) && !closing {
+                    return;
+                }
+                st.ping_retry = None;
+                let Some(ping) = st.pings.pop_front() else { return };
+                ping
+            };
+            let response = self.call(ping.request.clone());
+            let status = response.status;
+            let json = Value::parse(&response.body).unwrap_or_default();
+            let code = json["error"].as_str().unwrap_or("");
+            let monitor = ping.monitor.clone();
+            let mut st = self.lock();
+            let retry = html(&response) || matches!(status, 0 | 408 | 500..=599);
+            let line = match status {
+                _ if retry && ping.attempts + 1 < MAX_PING_ATTEMPTS && !closing => {
+                    st.ping_retry = Some(st.now() + Duration::from_secs(u64::from(ping.attempts) + 1));
+                    st.pings.push_front(Ping { attempts: ping.attempts + 1, ..ping });
+                    return;
+                }
+                _ if retry => Some((
+                    Level::Warn,
+                    format!(
+                        "a check-in of {monitor} was dropped after {} failed attempts ({status})",
+                        ping.attempts + 1
+                    ),
+                )),
+                200..=299 => {
+                    let refused = json["config_refused"].as_str().filter(|_| st.refused_config.insert(monitor.clone()));
+                    drop(st);
+                    if let Some(why) = refused {
+                        self.cfg.diag.log(
+                            Level::Warn,
+                            "heartbeat_config",
+                            &format!(
+                                "the monitor config of heartbeat {monitor} was refused ({why}); the check-in counted"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                404 => {
+                    st.pings.retain(|p| p.monitor != monitor);
+                    st.beats.retain(|b| b.monitor != monitor);
+                    st.gone.insert(monitor.clone()).then(|| {
+                        (
+                            Level::Error,
+                            format!("no heartbeat {monitor} in this project ({code}); this process does not ping it again. Pass a monitor config to create it"),
+                        )
+                    })
+                }
+                _ => {
+                    let level = if matches!(status, 400 | 403) { Level::Error } else { Level::Warn };
+                    let message = json["message"].as_str().unwrap_or("");
+                    Some((level, format!("a check-in of {monitor} was refused ({status} {code} {message})")))
+                }
+            };
+            let seq = ping.seq;
+            st.flushes.iter_mut().filter(|f| seq < f.pings).for_each(|f| f.failed = true);
+            drop(st);
+            if let Some((level, line)) = line {
+                self.cfg.diag.log(level, if status == 404 { "heartbeat_gone" } else { "heartbeat" }, &line);
+            }
         }
     }
 
@@ -760,32 +1225,51 @@ enum Decision {
     },
     /// Keep and retry no sooner than this many seconds (0: the local schedule).
     Retry(u64),
+    /// A page from a captive portal or a proxy: keep the queue, spend none of the retry budget,
+    /// and try again in five minutes.
+    NotIngest,
+}
+
+/// Ingest never answers HTML, whatever the status says.
+fn html(response: &HttpResponse) -> bool {
+    response.header("content-type").is_some_and(|t| t.to_ascii_lowercase().contains("text/html"))
 }
 
 /// What a response means (`fixtures/responses.json`; OTLP follows OTLP/HTTP, spec 15.3).
 fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
+    if response.status != 0 && html(response) {
+        return Decision::NotIngest;
+    }
     let json = Value::parse(&response.body).unwrap_or_default();
+    let enveloped = json["error"].is_string();
     let code = json["error"].as_str().or(json["message"].as_str()).unwrap_or("").to_owned();
     let otlp = endpoint >= LOGS;
+    let retry_after = retry_after(response).min(MAX_HOLD);
     match response.status {
         200..=299 => Decision::Accept(json),
         300..=399 => Decision::Shutdown("redirect".into()),
+        // Only ingest's own refusal stops sending: a proxy's 403 says nothing about the key.
+        401 | 403 if !otlp && !enveloped => Decision::NotIngest,
         401 => Decision::Shutdown(code),
         403 if !otlp => Decision::Shutdown(code),
         413 => Decision::Split,
         429 if !otlp => {
             let billing = code == "monthly_cap_exceeded" || code == "monthly_error_cap_exceeded";
             let (named_wait, named) = rate_limit_categories(response.header("x-ratelimit-categories"));
-            let wait = if named_wait > 0 { named_wait } else { retry_after(response) };
-            let wait = if billing && wait == 0 { MONTHLY_HOLD } else { wait.min(MONTHLY_HOLD) };
+            let wait = if named_wait > 0 { named_wait } else { self::retry_after(response) };
+            let wait = match (billing, wait) {
+                (true, 0) => MONTHLY_HOLD,
+                (true, wait) => wait.min(MONTHLY_HOLD),
+                (false, wait) => wait.min(MAX_HOLD),
+            };
             let narrowed: Vec<&'static str> =
                 CATEGORIES[endpoint].iter().copied().filter(|c| named.iter().any(|n| n == c)).collect();
             let categories = if narrowed.is_empty() { CATEGORIES[endpoint].to_vec() } else { narrowed };
             Decision::Hold { wait, categories, billing }
         }
-        503 if !otlp => Decision::Retry(retry_after(response).max(10)),
-        0 | 429 | 502..=504 => Decision::Retry(retry_after(response)),
-        500..=599 if !otlp => Decision::Retry(retry_after(response)),
+        503 if !otlp => Decision::Retry(retry_after.max(10)),
+        0 | 429 | 502..=504 => Decision::Retry(retry_after),
+        408 | 500..=599 if !otlp => Decision::Retry(retry_after),
         _ => Decision::Refuse(code),
     }
 }
@@ -858,10 +1342,17 @@ mod tests {
     fn a_shorter_hold_keeps_the_longer_one() {
         let mut state = State::default();
         state.hold(&["event"], 600, false);
-        let until = state.holds["event"].0;
+        let until = state.holds["event"].until;
         state.hold(&["event"], 1, false);
-        assert_eq!(state.holds["event"].0, until);
+        assert_eq!(state.holds["event"].until, until);
         assert!(state.held(BATCH));
+    }
+
+    fn http_date(secs: u64) -> String {
+        let iso = util::iso8601(secs * 1000);
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            [iso[5..7].parse::<usize>().unwrap() - 1];
+        format!("Mon, {} {month} {} {} GMT", &iso[8..10], &iso[..4], &iso[11..19])
     }
 
     #[test]
@@ -882,33 +1373,35 @@ mod tests {
                 .flatten()
                 .map(|(k, v)| {
                     let v = v.as_str().unwrap();
-                    let v = if v.starts_with("<<now+90s") {
-                        "Thu, 01 Jan 2099 00:00:00 GMT".to_owned()
-                    } else {
-                        v.to_owned()
-                    };
+                    let v =
+                        if v.starts_with("<<now+90s") { http_date(util::now_ms() / 1000 + 90) } else { v.to_owned() };
                     (k.clone(), v)
                 })
                 .collect();
+            // A fault row is played against the real transports in tests/runtime.rs; what they
+            // hand the sender for every one of them is no answer.
+            let fault = case["fault"].is_string();
             let response = HttpResponse {
-                status: case["status"].as_u64().unwrap() as u16,
+                status: if fault { 0 } else { case["status"].as_u64().unwrap() as u16 },
                 headers,
-                body: case["body"].to_string().into_bytes(),
+                body: match &case["body"] {
+                    Value::String(page) => page.clone().into_bytes(),
+                    body => body.to_string().into_bytes(),
+                },
             };
             let decision = decide(endpoint, &response);
             let name = &case["name"];
-            let wait = |w: u64| {
-                if case["wait"].as_str() == Some("escalating") {
-                    w == 0
-                } else if name == "Retry-After as an HTTP-date" {
-                    w > 1000
-                } else {
-                    case["wait"].as_u64() == Some(w)
-                }
+            let wait = |w: u64| match case["wait"].as_str() {
+                Some("escalating") => w == 0,
+                Some(_) => false,
+                None if name == "Retry-After as an HTTP-date" => (80..=90).contains(&w),
+                None if fault => w == 0,
+                None => case["wait"].as_u64() == Some(w),
             };
             let ok = match (case["action"].as_str().unwrap(), &decision) {
                 ("drop" | "degrade", Decision::Accept(_) | Decision::Refuse(_)) => true,
                 ("split", Decision::Split) | ("shutdown", Decision::Shutdown(_)) => true,
+                ("retry", Decision::NotIngest) => case["wait"] == "network",
                 ("retry", Decision::Retry(w)) => wait(*w),
                 ("hold", Decision::Hold { wait: w, categories, billing }) => {
                     wait(*w)

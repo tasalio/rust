@@ -3,7 +3,8 @@
   "version": 1,
   "$notes": {
     "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
-    "clock": "`{do: \"advance\", args: [ms]}` moves the runner's fake clock. `{do: \"interact\"}` simulates input on the page. `replayEnd` ends the recording (page hide). Items on /v1/replay are matched as `replay: {segment, bytes}`."
+    "clock": "`{do: \"advance\", args: [ms]}` moves the runner's fake clock. `{do: \"interact\"}` simulates input on the page. `replayEnd` ends the recording (page hide). `offline` and `online` make the browser report itself so; a request made while offline fails as a network error. Items on /v1/replay are matched as `replay: {segment, bytes, replayId, sessionId}`.",
+    "config": "`config` is the /v1/config body served before init, as in config.json."
   },
   "scenarios": [
     {
@@ -208,6 +209,293 @@
         "requests": {
           "/v1/replay": 0
         }
+      }
+    },
+    {
+      "name": "nothing is sent before the first interaction",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "advance",
+          "args": [
+            11000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 0
+        }
+      }
+    },
+    {
+      "name": "reset sends the tail under the old ids, then records a new replay",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            6000
+          ]
+        },
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            2000
+          ]
+        },
+        {
+          "do": "reset"
+        },
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            6000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            },
+            "capture": {
+              "replayId": "first"
+            }
+          },
+          {
+            "replay": {
+              "segment": 1
+            },
+            "same": {
+              "replayId": "first"
+            }
+          },
+          {
+            "replay": {
+              "segment": 0
+            },
+            "differs": {
+              "replayId": "first"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a new session starts a new replay",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            6000
+          ]
+        },
+        {
+          "do": "advance",
+          "args": [
+            1800000
+          ]
+        },
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            6000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            },
+            "capture": {
+              "sessionId": "old",
+              "replayId": "old"
+            }
+          },
+          {
+            "replay": {
+              "segment": 0
+            },
+            "differs": {
+              "sessionId": "old",
+              "replayId": "old"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "segments made offline are sent once back online",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "offline"
+        },
+        {
+          "do": "advance",
+          "args": [
+            16000
+          ]
+        },
+        {
+          "do": "online"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            }
+          },
+          {
+            "replay": {
+              "segment": 1
+            }
+          },
+          {
+            "replay": {
+              "segment": 2
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an invalid mask selector turns replay off",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "config": {
+        "replay": {
+          "mask_selectors": [
+            "::nope("
+          ]
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            11000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/replay": 0
+        },
+        "logged": [
+          "warn"
+        ]
+      }
+    },
+    {
+      "name": "an invalid unmask selector is skipped",
+      "capability": "replay",
+      "options": {
+        "replay": {
+          "sampleRate": 1
+        }
+      },
+      "config": {
+        "replay": {
+          "mask_all_text": true,
+          "unmask_selectors": [
+            "::nope(",
+            ".public"
+          ]
+        }
+      },
+      "steps": [
+        {
+          "do": "interact"
+        },
+        {
+          "do": "advance",
+          "args": [
+            6000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "replay": {
+              "segment": 0
+            }
+          }
+        ],
+        "logged": [
+          "warn"
+        ]
       }
     }
   ]

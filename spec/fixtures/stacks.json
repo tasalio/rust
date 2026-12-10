@@ -209,6 +209,43 @@
           "in_app": true
         }
       ]
+    },
+    {
+      "name": "Dart built with --split-debug-info: address frames and the image they belong to",
+      "$note": "What a Dart 3.14 AOT build printed for a throw in Cart.total, called by checkout, called by main. The build has no file or line at run time, so each frame is its address, and the error carries `image` as its `debug_meta.images` entry. With that build's symbol file the server shows Cart.total at app.dart:8, checkout at :15 and main at :19.",
+      "stack": "*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***\npid: 26, tid: 281473778708800, name DartWorker\nos: linux arch: arm64 comp: no sim: no\nbuild_id: 'e7f05deb12a15f4b010f48abfe87d872'\nisolate_dso_base: ffffb8c2f000, vm_dso_base: 0\nisolate_instructions: ffffb8c6f000, vm_instructions: 0\n    #00 abs 0000ffffb8ca1967 virt 0000000000072967 _kDartSnapshotText+0x32967\n    #01 abs 0000ffffb8ca187b virt 000000000007287b _kDartSnapshotText+0x3287b\n    #02 abs 0000ffffb8ca9cb7 virt 000000000007acb7 _kDartSnapshotText+0x3acb7\n",
+      "frames": [
+        {
+          "file": "",
+          "line": 0,
+          "function": "_kDartSnapshotText+0x3acb7",
+          "in_app": true,
+          "instruction_addr": "0x0000ffffb8ca9cb7",
+          "debug_id": "e7f05deb12a15f4b010f48abfe87d872"
+        },
+        {
+          "file": "",
+          "line": 0,
+          "function": "_kDartSnapshotText+0x3287b",
+          "in_app": true,
+          "instruction_addr": "0x0000ffffb8ca187b",
+          "debug_id": "e7f05deb12a15f4b010f48abfe87d872"
+        },
+        {
+          "file": "",
+          "line": 0,
+          "function": "_kDartSnapshotText+0x32967",
+          "in_app": true,
+          "instruction_addr": "0x0000ffffb8ca1967",
+          "debug_id": "e7f05deb12a15f4b010f48abfe87d872"
+        }
+      ],
+      "image": {
+        "type": "elf",
+        "debug_id": "e7f05deb12a15f4b010f48abfe87d872",
+        "image_addr": "0xffffb8c2f000",
+        "arch": "arm64"
+      }
     }
   ]
 }

@@ -1,0 +1,825 @@
+{
+  "$comment": "Every place a secret can leave an SDK (SPEC section 19). Each scenario puts a secret on one surface: the secret never reaches the wire, and the record still does. xyz_sk_4eC39HqLyjWDarjtT1zdp7dc is a key the value patterns catch.",
+  "version": 1,
+  "$notes": {
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
+    "neverSent": "`neverSent` is checked against every request body, decompressed, so a secret is caught on any field."
+  },
+  "scenarios": [
+    {
+      "name": "a secret in an exception message is filtered",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "captureException",
+          "args": [
+            "error(charge failed for xyz_sk_4eC39HqLyjWDarjtT1zdp7dc)"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "charge failed for [Filtered]"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        ]
+      }
+    },
+    {
+      "name": "a secret in a captured message is filtered",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "captureMessage",
+          "args": [
+            "retrying with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "retrying with [Filtered]"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        ]
+      }
+    },
+    {
+      "name": "a secret in a property value is filtered",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "payment_failed",
+            {
+              "note": "paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+              "plan": "pro"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "payment_failed",
+              "payload": {
+                "note": "paid with [Filtered]",
+                "plan": "pro"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        ]
+      }
+    },
+    {
+      "name": "traits pass key and value redaction",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "identify",
+          "args": [
+            "user_1",
+            {
+              "apiKey": "k-123456",
+              "note": "uses xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+              "plan": "pro"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "identify": {
+              "user_id": "user_1",
+              "$set": {
+                "apiKey": "[Filtered]",
+                "note": "uses [Filtered]",
+                "plan": "pro"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "k-123456"
+        ]
+      }
+    },
+    {
+      "name": "scope tags pass key and value redaction",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "setTag",
+          "args": [
+            "upstream",
+            "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+          ]
+        },
+        {
+          "do": "setTag",
+          "args": [
+            "auth_token",
+            "abc123"
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "tags": {
+                "upstream": "[Filtered]",
+                "auth_token": "[Filtered]"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "abc123"
+        ]
+      }
+    },
+    {
+      "name": "per-call tags pass key and value redaction",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "captureException",
+          "args": [
+            "error(boom)",
+            {
+              "tags": {
+                "api_key": "k-123456",
+                "note": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+                "tier": "gold"
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "tags": {
+                "api_key": "[Filtered]",
+                "note": "[Filtered]",
+                "tier": "gold"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "k-123456"
+        ]
+      }
+    },
+    {
+      "name": "error context passes key and value redaction",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "setContext",
+          "args": [
+            "billing",
+            {
+              "customer_secret": "cs-998877",
+              "note": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+            }
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "boom"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "cs-998877"
+        ]
+      }
+    },
+    {
+      "name": "breadcrumb message and data are filtered",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "addBreadcrumb",
+          "args": [
+            {
+              "message": "called with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+              "data": {
+                "url": "https://api.example.com/cb?token=t0k3n998877",
+                "password": "hunter2-pw"
+              }
+            }
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "boom"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "t0k3n998877",
+          "hunter2-pw"
+        ]
+      }
+    },
+    {
+      "name": "registered properties are filtered",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "register",
+          "args": [
+            {
+              "ref": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+              "session_token": "st-445566"
+            }
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "opened"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "opened"
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "st-445566"
+        ]
+      }
+    },
+    {
+      "name": "a hook cannot bring back what redaction removes",
+      "capability": "common",
+      "options": {
+        "hooks": "addSecret"
+      },
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "paid"
+          ]
+        },
+        {
+          "do": "captureMessage",
+          "args": [
+            "boom"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "paid",
+              "payload": {
+                "note": "paid with [Filtered]"
+              }
+            }
+          },
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "paid with [Filtered]"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        ]
+      }
+    },
+    {
+      "name": "a secret is filtered before a long value is cut",
+      "capability": "common",
+      "steps": [
+        {
+          "do": "track",
+          "args": [
+            "signed_in",
+            {
+              "note": "repeat(x,240) eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "payload": {
+                "note": {
+                  "pattern": "^x{240} \\[Filtered\\]$"
+                }
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "eyJhbGci"
+        ]
+      }
+    },
+    {
+      "name": "redactValues and the SDK's own key are filtered anywhere",
+      "capability": "common",
+      "options": {
+        "redactValues": [
+          "Tr0ub4dor&3-corp"
+        ]
+      },
+      "steps": [
+        {
+          "do": "captureMessage",
+          "args": [
+            "bind failed for svc:Tr0ub4dor&3-corp@ldap"
+          ]
+        },
+        {
+          "do": "track",
+          "args": [
+            "configured",
+            {
+              "hint": "Tr0ub4dor&3-corp",
+              "key": "started with $key"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "bind failed for svc:[Filtered]@ldap"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "Tr0ub4dor&3-corp",
+          "$key"
+        ]
+      }
+    },
+    {
+      "name": "values of secret environment variables are filtered",
+      "capability": "server",
+      "options": {
+        "$env": {
+          "PAYMENT_WEBHOOK_SECRET": "whsec_5f8e2c1a9b7d4e6f",
+          "SESSION_TIMEOUT_MS": "1800000000000",
+          "APP_NAME": "acme-billing-service"
+        }
+      },
+      "steps": [
+        {
+          "do": "captureMessage",
+          "args": [
+            "signature mismatch for whsec_5f8e2c1a9b7d4e6f after 1800000000000 ms in acme-billing-service"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "signature mismatch for [Filtered] after 1800000000000 ms in acme-billing-service"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": [
+          "whsec_5f8e2c1a9b7d4e6f"
+        ]
+      }
+    },
+    {
+      "name": "redactEnvValues false leaves environment values alone",
+      "capability": "server",
+      "options": {
+        "redactEnvValues": false,
+        "$env": {
+          "PAYMENT_WEBHOOK_SECRET": "whsec_5f8e2c1a9b7d4e6f"
+        }
+      },
+      "steps": [
+        {
+          "do": "captureMessage",
+          "args": [
+            "signature mismatch for whsec_5f8e2c1a9b7d4e6f"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "exceptions": [
+                {
+                  "value": "signature mismatch for whsec_5f8e2c1a9b7d4e6f"
+                }
+              ]
+            }
+          }
+        ],
+        "neverSent": []
+      }
+    },
+    {
+      "name": "requestHeaders adds headers, and their values are still filtered",
+      "capability": "server",
+      "options": {
+        "requestHeaders": [
+          "x-request-id",
+          "x-upstream-key",
+          "x-forwarded-for"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "POST",
+              "route": "/pay",
+              "path": "/pay",
+              "headers": {
+                "X-Request-Id": "req-1",
+                "X-Upstream-Key": "uk-778899",
+                "X-Debug": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+                "X-Forwarded-For": "203.0.113.7"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "captureMessage",
+              "args": [
+                "boom"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "request": {
+                "headers": {
+                  "X-Request-Id": "req-1",
+                  "X-Upstream-Key": "[Filtered]",
+                  "X-Debug": null,
+                  "X-Forwarded-For": null
+                }
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "uk-778899",
+          "203.0.113.7"
+        ]
+      }
+    },
+    {
+      "name": "span names and attributes are filtered",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/"
+            }
+          ],
+          "steps": [
+            {
+              "do": "startSpan",
+              "args": [
+                "charge xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+                {
+                  "attributes": {
+                    "card.token": "tok_12345678",
+                    "note": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+                    "payment.provider": "acme"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/traces",
+            "item": {
+              "name": "charge [Filtered]",
+              "attributes": {
+                "card.token": "[Filtered]",
+                "note": "[Filtered]",
+                "payment.provider": "acme"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "tok_12345678"
+        ]
+      }
+    },
+    {
+      "name": "log bodies and attributes are filtered",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "logger.warn",
+          "args": [
+            "retry with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+            {
+              "api_key": "k-123456",
+              "note": "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+            }
+          ]
+        },
+        {
+          "do": "logger.info",
+          "args": [
+            "login failed password=hunter2 user=dana"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "retry with [Filtered]",
+              "attributes": {
+                "api_key": "[Filtered]",
+                "note": "[Filtered]"
+              }
+            }
+          },
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "body": "login failed password=[Filtered] user=dana"
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc",
+          "k-123456",
+          "hunter2"
+        ]
+      }
+    },
+    {
+      "name": "a log line keeps its own identity attributes",
+      "capability": "otlp",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "baggage": "tasalio.device_id=d1,tasalio.session_id=s1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "logger.info",
+              "args": [
+                "loaded",
+                {
+                  "session": "raw-cookie-value"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/logs",
+            "item": {
+              "attributes": {
+                "session.id": "s1",
+                "device.id": "d1",
+                "session": "[Filtered]"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "raw-cookie-value"
+        ]
+      }
+    },
+    {
+      "name": "a heartbeat's failure output is filtered",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "nightly-sync"
+          ],
+          "steps": [
+            {
+              "do": "throw",
+              "args": [
+                "upstream refused xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+              ]
+            }
+          ],
+          "throws": "upstream refused xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "nightly-sync",
+              "status": "fail",
+              "output": {
+                "contains": "upstream refused [Filtered]"
+              }
+            }
+          }
+        ],
+        "neverSent": [
+          "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+        ]
+      }
+    }
+  ]
+}

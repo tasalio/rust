@@ -1,0 +1,205 @@
+{
+  "$comment": "What a browser recording must never hold (SPEC section 12). Run in a real browser, and again whenever the @rrweb/record pin moves.",
+  "version": 1,
+  "$notes": {
+    "cases": "`html` is the page's body when recording starts, with `options` passed to the replay integration and `config` as the /v1/config replay settings. `then` runs in order, in one task: {type: [selector, text]} types into an element, {addClass: [selector, class]}, {setText: [selector, text]}, {draw: [selector]} draws on a canvas, {console: [level, text]} writes a console line. The runner then ends the recording and decompresses every segment sent to /v1/replay. `never` lists strings no segment may hold; `kept` lists strings one must.",
+    "shadow": "Declarative shadow roots (`<template shadowrootmode=\"open\">`) and `srcdoc` iframes are same-origin and are parsed with the page."
+  },
+  "cases": [
+    {
+      "name": "replay privacy: a password is never recorded, even under tsl-unmask",
+      "capability": "replay",
+      "html": "<div class=\"tsl-unmask\"><input type=\"password\" id=\"p\"></div>",
+      "then": [
+        {
+          "type": [
+            "#p",
+            "hunter2-Secret"
+          ]
+        }
+      ],
+      "never": [
+        "hunter2-Secret"
+      ]
+    },
+    {
+      "name": "replay privacy: every input type is masked",
+      "capability": "replay",
+      "html": "<input id=\"a\"><input type=\"email\" id=\"b\"><input type=\"hidden\" value=\"hidden-csrf-9f8e\"><textarea id=\"d\"></textarea>",
+      "then": [
+        {
+          "type": [
+            "#a",
+            "Dana Visible"
+          ]
+        },
+        {
+          "type": [
+            "#b",
+            "dana@example.com"
+          ]
+        },
+        {
+          "type": [
+            "#d",
+            "free text note"
+          ]
+        }
+      ],
+      "never": [
+        "Dana Visible",
+        "dana@example.com",
+        "hidden-csrf-9f8e",
+        "free text note"
+      ]
+    },
+    {
+      "name": "replay privacy: a textarea's initial text is masked",
+      "capability": "replay",
+      "html": "<textarea>initial secret note</textarea>",
+      "never": [
+        "initial secret note"
+      ]
+    },
+    {
+      "name": "replay privacy: a select's options are masked",
+      "capability": "replay",
+      "html": "<select><option>Pick a card</option><option selected>Visa ending 4242</option></select>",
+      "never": [
+        "Visa ending 4242"
+      ]
+    },
+    {
+      "name": "replay privacy: contenteditable is masked like an input",
+      "capability": "replay",
+      "html": "<div contenteditable=\"true\" id=\"e\"></div>",
+      "then": [
+        {
+          "type": [
+            "#e",
+            "Dear Dana, the code is 8812"
+          ]
+        }
+      ],
+      "never": [
+        "Dear Dana, the code is 8812"
+      ]
+    },
+    {
+      "name": "replay privacy: tsl-mask reaches into a shadow root",
+      "capability": "replay",
+      "html": "<div class=\"tsl-mask\"><x-card><template shadowrootmode=\"open\"><p>Dana Smith, 12 Canal St</p></template></x-card></div>",
+      "never": [
+        "Dana Smith, 12 Canal St"
+      ]
+    },
+    {
+      "name": "replay privacy: tsl-mask reaches into a same-origin iframe",
+      "capability": "replay",
+      "html": "<div class=\"tsl-mask\"><iframe srcdoc=\"<p>Account 9183-2210</p>\"></iframe></div>",
+      "never": [
+        "Account 9183-2210"
+      ]
+    },
+    {
+      "name": "replay privacy: an iframe inside a blocked element is not recorded",
+      "capability": "replay",
+      "html": "<div class=\"tsl-block\"><iframe srcdoc=\"<p>Blocked frame text</p>\"></iframe></div>",
+      "never": [
+        "Blocked frame text"
+      ]
+    },
+    {
+      "name": "replay privacy: a mutation under a newly blocked ancestor is not recorded",
+      "capability": "replay",
+      "html": "<div id=\"b\"><p id=\"q\">public</p></div>",
+      "then": [
+        {
+          "addClass": [
+            "#b",
+            "tsl-block"
+          ]
+        },
+        {
+          "setText": [
+            "#q",
+            "Late secret text"
+          ]
+        }
+      ],
+      "never": [
+        "Late secret text"
+      ]
+    },
+    {
+      "name": "replay privacy: a canvas is not recorded",
+      "capability": "replay",
+      "html": "<canvas id=\"c\" width=\"40\" height=\"40\"></canvas>",
+      "then": [
+        {
+          "draw": [
+            "#c"
+          ]
+        }
+      ],
+      "never": [
+        "data:image/",
+        "rr_dataURL"
+      ]
+    },
+    {
+      "name": "replay privacy: URLs in attributes lose their query and fragment",
+      "capability": "replay",
+      "html": "<a href=\"/reset?token=abc123secret#t\">Reset</a><img alt=\"\" src=\"/i.png?X-Amz-Signature=sigsecret1\"><img alt=\"\" srcset=\"/i.png?sig=srcsetsecret 2x\"><form action=\"/pay?code=formsecret1\"></form>",
+      "kept": [
+        "/reset"
+      ],
+      "never": [
+        "abc123secret",
+        "sigsecret1",
+        "srcsetsecret",
+        "formsecret1"
+      ]
+    },
+    {
+      "name": "replay privacy: recorded text passes the value patterns",
+      "capability": "replay",
+      "html": "<p>Your key: xyz_sk_4eC39HqLyjWDarjtT1zdp7dc</p>",
+      "kept": [
+        "Your key: [Filtered]"
+      ],
+      "never": [
+        "xyz_sk_4eC39HqLyjWDarjtT1zdp7dc"
+      ]
+    },
+    {
+      "name": "replay privacy: console lines are redacted",
+      "capability": "replay",
+      "html": "<p>console</p>",
+      "then": [
+        {
+          "console": [
+            "log",
+            "retry with Bearer abcDEF123456ghiJKL"
+          ]
+        }
+      ],
+      "never": [
+        "abcDEF123456ghiJKL"
+      ]
+    },
+    {
+      "name": "replay privacy: config mask selectors add to the classes",
+      "capability": "replay",
+      "html": "<p class=\"customer-name\">Dana Smith</p>",
+      "config": {
+        "mask_selectors": [
+          ".customer-name"
+        ]
+      },
+      "never": [
+        "Dana Smith"
+      ]
+    }
+  ]
+}

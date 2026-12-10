@@ -1,9 +1,11 @@
 {
-  "$comment": "checkIn and withHeartbeat in backend SDKs (SPEC section 11).",
+  "$comment": "checkIn, withHeartbeat and startHeartbeat in backend SDKs (SPEC section 11).",
   "version": 1,
   "$notes": {
-    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there.",
-    "items": "Requests to /v1/check-ins are matched as `checkIn: {token, signal, rid, body}`; `signal` is empty for a finish, else `start`, `fail` or the exit code.",
+    "format": "Format as in scenarios.json: `respond`, `steps`, `expect` mean the same there. In this file `sent` is ordered: each entry matches an item sent after the one the entry before it matched.",
+    "items": "A check-in by handle is POST /v1/check-ins, matched as `checkIn: <its JSON body>` (`handle`, `status`, `runId`, `durationMs`, `exitCode`, `output`, `monitor`). A token ping to /v1/check-ins/<token> is matched as `ping: {token, signal, rid, body, authorization}`: `signal` is empty for a finish, else `start`, `fail` or the exit code, and `authorization` is the Authorization header, null when absent.",
+    "options": "Scenarios run with the secret key and `environment: production` unless `options` say otherwise.",
+    "timing": "`advance` moves the runner's fake clock, as in replay.json; retry waits run on it too. `startHeartbeat` returns a heartbeat, and the steps `heartbeat.tick` and `heartbeat.stop` call it.",
     "flush": "Each scenario ends with flush: an SDK that queues pings sends them there (SPEC section 11)."
   },
   "scenarios": [
@@ -14,7 +16,7 @@
         {
           "do": "withHeartbeat",
           "args": [
-            "tok1"
+            "nightly-sync"
           ],
           "steps": [
             {
@@ -34,33 +36,33 @@
         "sent": [
           {
             "checkIn": {
-              "token": "tok1",
-              "signal": "start"
+              "handle": "nightly-sync",
+              "status": "start"
             },
             "capture": {
-              "rid": "run"
+              "runId": "run"
             }
           },
           {
             "checkIn": {
-              "token": "tok1",
-              "signal": ""
+              "handle": "nightly-sync",
+              "status": "ok"
             },
             "same": {
-              "rid": "run"
+              "runId": "run"
             }
           }
         ]
       }
     },
     {
-      "name": "withHeartbeat sends fail with the message and throws on",
+      "name": "withHeartbeat sends fail with the error's type and message, captures it once, and throws on",
       "capability": "heartbeats",
       "steps": [
         {
           "do": "withHeartbeat",
           "args": [
-            "tok1"
+            "nightly-sync"
           ],
           "steps": [
             {
@@ -80,16 +82,56 @@
         "sent": [
           {
             "checkIn": {
-              "token": "tok1",
-              "signal": "start"
+              "handle": "nightly-sync",
+              "status": "start"
             }
           },
           {
             "checkIn": {
-              "token": "tok1",
-              "signal": "fail",
-              "body": {
-                "contains": "sync broke"
+              "handle": "nightly-sync",
+              "status": "fail",
+              "output": {
+                "pattern": "^[A-Za-z_][A-Za-z0-9_.:\\\\]*: sync broke$"
+              }
+            }
+          }
+        ],
+        "errorCount": {
+          "sync broke": 1
+        }
+      }
+    },
+    {
+      "name": "the error a heartbeat run throws names the handle and the run",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "nightly-sync"
+          ],
+          "steps": [
+            {
+              "do": "throw",
+              "args": [
+                "sync broke"
+              ]
+            }
+          ],
+          "throws": "sync broke"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/errors",
+            "item": {
+              "tags": {
+                "heartbeat.handle": "nightly-sync",
+                "heartbeat.run_id": "any"
               }
             }
           }
@@ -103,7 +145,7 @@
         {
           "do": "checkIn",
           "args": [
-            "tok1",
+            "nightly-sync",
             3
           ]
         },
@@ -115,29 +157,174 @@
         "sent": [
           {
             "checkIn": {
-              "token": "tok1",
-              "signal": "3"
+              "handle": "nightly-sync",
+              "status": "fail",
+              "exitCode": 3
             }
           }
         ]
       }
     },
     {
-      "name": "a failing ping never breaks the job",
+      "name": "exit code 0 is ok",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            0
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "nightly-sync",
+              "status": "ok",
+              "exitCode": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an exit code outside 0 to 255 or not an integer is a fail with no code",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            -1
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            256
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            1.5
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 3
+        },
+        "sent": [
+          {
+            "checkIn": {
+              "status": "fail",
+              "exitCode": null
+            }
+          }
+        ],
+        "notSent": [
+          {
+            "checkIn": {
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "the monitor config rides on the check-in",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start",
+            {
+              "monitor": {
+                "name": "Nightly sync",
+                "schedule": "0 3 * * *",
+                "timezone": "Europe/Amsterdam",
+                "grace": 10
+              }
+            }
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "hourly-export",
+            "ok",
+            {
+              "monitor": {
+                "name": "Hourly export",
+                "interval_seconds": 3600,
+                "grace": 5
+              }
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "nightly-sync",
+              "status": "start",
+              "monitor": {
+                "name": "Nightly sync",
+                "schedule": "0 3 * * *",
+                "timezone": "Europe/Amsterdam",
+                "grace": 10
+              }
+            }
+          },
+          {
+            "checkIn": {
+              "handle": "hourly-export",
+              "status": "ok",
+              "monitor": {
+                "name": "Hourly export",
+                "interval_seconds": 3600,
+                "grace": 5
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a failing ping is retried in order and never breaks the job",
       "capability": "heartbeats",
       "respond": [
         {
+          "endpoint": "/v1/check-ins",
           "status": 503
         },
         {
-          "status": 404
+          "endpoint": "/v1/check-ins",
+          "status": 503
         }
       ],
       "steps": [
         {
           "do": "withHeartbeat",
           "args": [
-            "tok1"
+            "nightly-sync"
           ],
           "steps": [
             {
@@ -154,9 +341,559 @@
         }
       ],
       "expect": {
+        "requests": {
+          "/v1/check-ins": 4
+        },
+        "sent": [
+          {
+            "checkIn": {
+              "status": "start"
+            }
+          },
+          {
+            "checkIn": {
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a ping is tried at most three times",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 503
+        },
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 503
+        },
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 503
+        },
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 503
+        }
+      ],
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 3
+        },
         "logged": [
           "warn"
         ]
+      }
+    },
+    {
+      "name": "429 is final for that ping",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 429,
+          "body": {
+            "error": "check_in_rate_limited"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start"
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        }
+      }
+    },
+    {
+      "name": "a refused monitor config is logged once and the check-in counts",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "config_refused": "schedule is not a cron expression"
+          }
+        },
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "config_refused": "schedule is not a cron expression"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start",
+            {
+              "monitor": {
+                "name": "Nightly sync",
+                "schedule": "every night"
+              }
+            }
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        },
+        "logged": [
+          "warn"
+        ]
+      }
+    },
+    {
+      "name": "a 400 is final and logged",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 400,
+          "body": {
+            "error": "invalid_monitor",
+            "message": "grace must be 1 to 40320"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start",
+            {
+              "monitor": {
+                "name": "Nightly sync",
+                "interval_seconds": 3600,
+                "grace": 0
+              }
+            }
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        },
+        "logged": [
+          "error"
+        ]
+      }
+    },
+    {
+      "name": "a 404 stops pings for that handle and logs once",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 404,
+          "body": {
+            "error": "monitor_not_found"
+          }
+        }
+      ],
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start"
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "checkIn",
+          "args": [
+            "other-job",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        },
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "other-job"
+            }
+          }
+        ],
+        "logged": [
+          "error"
+        ]
+      }
+    },
+    {
+      "name": "withHeartbeat never waits on the network",
+      "capability": "heartbeats",
+      "respond": [
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 200,
+          "delayMs": 5000
+        },
+        {
+          "endpoint": "/v1/check-ins",
+          "status": 200,
+          "delayMs": 5000
+        }
+      ],
+      "steps": [
+        {
+          "do": "withHeartbeat",
+          "args": [
+            "nightly-sync"
+          ],
+          "steps": [
+            {
+              "do": "value",
+              "args": [
+                1
+              ]
+            }
+          ],
+          "returns": 1,
+          "withinMs": 100
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        }
+      }
+    },
+    {
+      "name": "a token is pinged on its own route and carries no key",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "0123456789abcdef0123456789abcdef",
+            "start",
+            {
+              "runId": "r1"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "ping": {
+              "token": "0123456789abcdef0123456789abcdef",
+              "signal": "start",
+              "rid": "r1",
+              "authorization": null
+            }
+          }
+        ],
+        "requests": {
+          "/v1/check-ins": 0
+        }
+      }
+    },
+    {
+      "name": "a public key cannot check in by handle",
+      "capability": "heartbeats",
+      "options": {
+        "key": "tsl_pk_test"
+      },
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "start"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 0
+        },
+        "logged": [
+          "warn"
+        ]
+      }
+    },
+    {
+      "name": "heartbeats are off in development",
+      "capability": "heartbeats",
+      "options": {
+        "environment": "development"
+      },
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 0
+        }
+      }
+    },
+    {
+      "name": "heartbeats true sends from development",
+      "capability": "heartbeats",
+      "options": {
+        "environment": "development",
+        "heartbeats": true
+      },
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "ok"
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 1
+        }
+      }
+    },
+    {
+      "name": "failure output keeps its last 10,000 bytes",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "checkIn",
+          "args": [
+            "nightly-sync",
+            "fail",
+            {
+              "output": "repeat(a,5000)repeat(b,6000)"
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "checkIn": {
+              "status": "fail",
+              "output": {
+                "pattern": "^a{4000}b{6000}$"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "startHeartbeat pings at once and then every interval",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "startHeartbeat",
+          "args": [
+            "queue-worker",
+            {
+              "intervalMs": 60000
+            }
+          ]
+        },
+        {
+          "do": "advance",
+          "args": [
+            125000
+          ]
+        },
+        {
+          "do": "heartbeat.stop"
+        },
+        {
+          "do": "advance",
+          "args": [
+            120000
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 3
+        },
+        "sent": [
+          {
+            "checkIn": {
+              "handle": "queue-worker",
+              "status": "ok"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "once ticked, startHeartbeat pings only after a tick",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "startHeartbeat",
+          "args": [
+            "queue-worker",
+            {
+              "intervalMs": 60000
+            }
+          ]
+        },
+        {
+          "do": "heartbeat.tick"
+        },
+        {
+          "do": "advance",
+          "args": [
+            60000
+          ]
+        },
+        {
+          "do": "advance",
+          "args": [
+            60000
+          ]
+        },
+        {
+          "do": "heartbeat.stop"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        }
+      }
+    },
+    {
+      "name": "startHeartbeat waits at least 30 seconds between pings",
+      "capability": "heartbeats",
+      "steps": [
+        {
+          "do": "startHeartbeat",
+          "args": [
+            "queue-worker",
+            {
+              "intervalMs": 1000
+            }
+          ]
+        },
+        {
+          "do": "advance",
+          "args": [
+            59000
+          ]
+        },
+        {
+          "do": "heartbeat.stop"
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "requests": {
+          "/v1/check-ins": 2
+        }
       }
     }
   ]

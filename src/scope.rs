@@ -60,6 +60,43 @@ thread_local! {
     static CTX: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static SDK_THREAD: Cell<bool> = const { Cell::new(false) };
     static PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    static CALLBACK: Cell<u32> = const { Cell::new(0) };
+    static LOGGING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs the app's own code on the SDK's behalf: a `before*` hook, the logger or the transport.
+/// What it calls on the SDK meanwhile is queued and never re-enters: see [`in_callback`].
+pub(crate) fn callback<R>(f: impl FnOnce() -> R) -> R {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = CALLBACK.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    let _ = CALLBACK.try_with(|depth| depth.set(depth.get() + 1));
+    let _leave = Leave;
+    f()
+}
+
+/// Inside a hook, the logger or the transport.
+pub(crate) fn in_callback() -> bool {
+    CALLBACK.try_with(|depth| depth.get() > 0).unwrap_or(true)
+}
+
+/// Runs the logger with one of the SDK's own messages, which is not the app's log line.
+pub(crate) fn logging<R>(f: impl FnOnce() -> R) -> R {
+    struct Leave(bool);
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = LOGGING.try_with(|l| l.set(self.0));
+        }
+    }
+    let _leave = Leave(LOGGING.try_with(|l| l.replace(true)).unwrap_or(true));
+    callback(f)
+}
+
+pub(crate) fn in_logger() -> bool {
+    LOGGING.try_with(Cell::get).unwrap_or(true)
 }
 
 /// Marks this thread as the SDK's own: its panics and `tracing` events are not the app's.

@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.4.0",
+  "spec": "1.5.0",
   "lib": "tasalio-rust",
   "runtimes": [
     "server"
@@ -25,6 +25,7 @@
     "Node with async frames, a file URL and the async separator": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
     "a webpack (error: …) wrapper is unwrapped": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
     "a recursion is collapsed to one copy of its cycle": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",
+    "Dart built with --split-debug-info: address frames and the image they belong to": "A Dart runtime's stack text; std::backtrace gives Rust no frame addresses or build ids on stable, so a stripped binary's frames carry their symbol names only",
     "the same arguments on a scope the client handed out": "The Rust client hands out no scope object; every scope method lives on Client and the other hostile cases cover it",
     "a promise handed to the SDK that rejects, already handled by the caller": "No addPendingWork in Rust: the SDK never takes the app's futures, and a process flushes on Guard drop or close()",
     "options that are not options": "Options is a typed struct; Rust cannot pass null or a non-object to Client::new",

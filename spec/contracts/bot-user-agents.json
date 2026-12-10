@@ -1,0 +1,20 @@
+{
+    "$comment": "GENERATED. A User-Agent holding any of these, case-insensitively, is a crawler, a headless browser or Tasalio's own uptime probe: client SDKs send it no analytics, server SDKs record no request or trace for it, and the server drops its errors while a project's crawler filter is on.",
+    "substrings": [
+        "Googlebot",
+        "Bingbot",
+        "AhrefsBot",
+        "SemrushBot",
+        "YandexBot",
+        "DuckDuckBot",
+        "Baiduspider",
+        "facebookexternalhit",
+        "Twitterbot",
+        "Applebot",
+        "PetalBot",
+        "HeadlessChrome",
+        "PhantomJS",
+        "Lighthouse",
+        "Tasalio-Uptime"
+    ]
+}

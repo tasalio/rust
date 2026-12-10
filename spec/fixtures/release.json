@@ -1,0 +1,144 @@
+{
+  "$comment": "Release detection when `release` is not set in code (SPEC section 23). The CLI follows the same order, so uploads and events agree.",
+  "version": 1,
+  "$notes": {
+    "cases": "`env` is the whole environment the SDK starts with and `options` what init is given; `release` is what errors and events carry, null for none. An SDK that reads git at build time runs these outside a repository."
+  },
+  "cases": [
+    {
+      "name": "release: TASALIO_RELEASE comes first",
+      "capability": "server",
+      "env": {
+        "TASALIO_RELEASE": "2026.12.1",
+        "VERCEL_GIT_COMMIT_SHA": "a1b2c3d",
+        "GITHUB_SHA": "e4f5a6b"
+      },
+      "release": "2026.12.1"
+    },
+    {
+      "name": "release: the option in code wins",
+      "capability": "server",
+      "options": {
+        "release": "web@3"
+      },
+      "env": {
+        "TASALIO_RELEASE": "2026.12.1"
+      },
+      "release": "web@3"
+    },
+    {
+      "name": "release: a hosting platform comes before CI",
+      "capability": "server",
+      "env": {
+        "GITHUB_SHA": "e4f5a6b",
+        "VERCEL_GIT_COMMIT_SHA": "a1b2c3d"
+      },
+      "release": "a1b2c3d"
+    },
+    {
+      "name": "release: platforms in their order",
+      "capability": "server",
+      "env": {
+        "SOURCE_VERSION": "s1",
+        "RENDER_GIT_COMMIT": "r1"
+      },
+      "release": "r1"
+    },
+    {
+      "name": "release: the slug commit before the build commit",
+      "capability": "server",
+      "env": {
+        "HEROKU_BUILD_COMMIT": "hb1",
+        "HEROKU_SLUG_COMMIT": "hs1"
+      },
+      "release": "hs1"
+    },
+    {
+      "name": "release: CI in its order",
+      "capability": "server",
+      "env": {
+        "CIRCLE_SHA1": "c1",
+        "CI_COMMIT_SHA": "g1",
+        "BUILDKITE_COMMIT": "b1"
+      },
+      "release": "g1"
+    },
+    {
+      "name": "release: a merge request uses its source commit",
+      "capability": "server",
+      "env": {
+        "CI_COMMIT_SHA": "g1",
+        "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA": "mr1"
+      },
+      "release": "mr1"
+    },
+    {
+      "name": "release: the generic names come after CI",
+      "capability": "server",
+      "env": {
+        "GIT_COMMIT": "x1",
+        "DRONE_COMMIT_SHA": "d1"
+      },
+      "release": "d1"
+    },
+    {
+      "name": "release: GIT_COMMIT before BUILD_VCS_NUMBER",
+      "capability": "server",
+      "env": {
+        "BUILD_VCS_NUMBER": "t1",
+        "GIT_COMMIT": "x1"
+      },
+      "release": "x1"
+    },
+    {
+      "name": "release: an empty value is skipped",
+      "capability": "server",
+      "env": {
+        "TASALIO_RELEASE": "",
+        "RAILWAY_GIT_COMMIT_SHA": "rw1"
+      },
+      "release": "rw1"
+    },
+    {
+      "name": "release: a $NAME left unexpanded is skipped",
+      "capability": "server",
+      "env": {
+        "TASALIO_RELEASE": "$TASALIO_RELEASE",
+        "CF_PAGES_COMMIT_SHA": "cf1"
+      },
+      "release": "cf1"
+    },
+    {
+      "name": "release: a ${NAME} left unexpanded is skipped",
+      "capability": "server",
+      "env": {
+        "TASALIO_RELEASE": "${GIT_SHA}",
+        "GITHUB_SHA": "gh1"
+      },
+      "release": "gh1"
+    },
+    {
+      "name": "release: a value equal to its own name is skipped",
+      "capability": "server",
+      "env": {
+        "VERCEL_GIT_COMMIT_SHA": "VERCEL_GIT_COMMIT_SHA",
+        "GITHUB_SHA": "gh1"
+      },
+      "release": "gh1"
+    },
+    {
+      "name": "release: FLY_IMAGE_REF is never read",
+      "capability": "server",
+      "env": {
+        "FLY_IMAGE_REF": "registry.fly.io/acme:deployment-01HZX"
+      },
+      "release": null
+    },
+    {
+      "name": "release: nothing set means no release",
+      "capability": "server",
+      "env": {},
+      "release": null
+    }
+  ]
+}
