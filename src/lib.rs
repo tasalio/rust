@@ -9,11 +9,7 @@ mod options;
 mod pattern;
 mod redact;
 mod scope;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
-    not(target_arch = "mips"),
-    not(target_arch = "mips64")
-))]
+#[cfg(tasalio_signals)]
 mod signals;
 mod trace;
 mod transport;
@@ -93,11 +89,7 @@ pub fn init(options: Options) -> Guard {
     if client.inner.config.opts.default_integrations {
         install_panic_hook();
     }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos", target_os = "freebsd"),
-        not(target_arch = "mips"),
-        not(target_arch = "mips64")
-    ))]
+    #[cfg(tasalio_signals)]
     if client.inner.config.handle_signals && client.shared().is_some() {
         signals::watch(&client);
     }

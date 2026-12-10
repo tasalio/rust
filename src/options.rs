@@ -422,6 +422,7 @@ pub(crate) struct Config {
     pub environment: String,
     pub service: String,
     pub traces_sample_rate: Option<f64>,
+    #[cfg(tasalio_signals)]
     pub handle_signals: bool,
     pub heartbeats: bool,
     /// `None` sends no logs.
@@ -465,11 +466,16 @@ impl Config {
         };
         let enabled = flag("TASALIO_ENABLED", opts.enabled, true);
         let debug = flag("TASALIO_DEBUG", opts.debug, false);
+        #[cfg(tasalio_signals)]
         let handle_signals = flag("TASALIO_HANDLE_SIGNALS", opts.handle_signals, true);
         let environment =
             opts.environment.clone().or_else(|| env("TASALIO_ENVIRONMENT")).unwrap_or_else(|| "production".into());
         let local = ["development", "dev", "local", "test", "testing"].contains(&environment.to_lowercase().as_str());
         let heartbeats = flag("TASALIO_HEARTBEATS", opts.heartbeats, !local);
+        #[cfg(not(tasalio_signals))]
+        if opts.handle_signals == Some(true) {
+            warnings.push("handle_signals has no effect on this platform; call close() before the process ends".into());
+        }
         let log_level = opts.log_level.unwrap_or_else(|| {
             let Some(raw) = env("TASALIO_LOG_LEVEL") else { return Some(Level::Info) };
             let level = match raw.to_lowercase().as_str() {
@@ -524,6 +530,7 @@ impl Config {
             environment,
             service,
             traces_sample_rate,
+            #[cfg(tasalio_signals)]
             handle_signals,
             heartbeats,
             log_level,
