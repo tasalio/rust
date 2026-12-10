@@ -72,11 +72,12 @@ fn serve(stream: TcpStream, mode: Mode, seen: Seen) {
     if let Mode::SlowAccept(ms) = mode {
         std::thread::sleep(Duration::from_millis(ms));
     }
+    // The reader's own handle: on Windows a cloned socket keeps its own receive timeout.
+    if let Mode::CloseIdle(ms) = mode {
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(ms))).unwrap();
+    }
     let mut answered = 0;
     loop {
-        if let Mode::CloseIdle(ms) = mode {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
-        }
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
