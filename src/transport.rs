@@ -102,7 +102,9 @@ pub(crate) fn reqwest_transport(make: Option<crate::options::ReqwestClient>, dia
                 return HttpResponse::default();
             }
         };
-        let status = resp.status().as_u16();
+        // An app's own client may follow redirects; where it ended is not ingest's answer.
+        let redirected = ::reqwest::Url::parse(&req.url).is_ok_and(|url| *resp.url() != url);
+        let status = if redirected { 300 } else { resp.status().as_u16() };
         let headers = resp
             .headers()
             .iter()
@@ -163,7 +165,9 @@ const NETWORK_HOLD: u64 = 300;
 const MAX_PINGS: usize = 100;
 const MAX_PING_ATTEMPTS: u32 = 3;
 const MAX_ATTEMPTS: u32 = 10;
-const MAX_NETWORK_ATTEMPTS: u32 = 3;
+/// The most the first send waits for /v1/config; one that got no answer is asked again a minute later.
+const CONFIG_WAIT: Duration = Duration::from_secs(2);
+const CONFIG_RETRY: Duration = Duration::from_secs(60);
 
 /// Work left for the sender thread: stack resolution and `before_send`. `None` drops the record.
 pub(crate) type Later = Box<dyn FnOnce() -> Option<String> + Send>;
@@ -353,10 +357,14 @@ struct State {
     holds: HashMap<&'static str, Hold>,
     /// When the first hold ends, so what it kept goes then rather than at the next interval.
     retry_at: Option<Instant>,
+    /// When a config fetch that got no answer is tried again.
+    config_at: Option<Instant>,
     /// Passes the sender has made, which a test's `advance` waits on.
     passes: u64,
     /// Records in one request per endpoint, halved after a timeout or a reset.
     batch: [Option<usize>; 4],
+    /// Quick retries an OTLP endpoint has spent on its chunk; a flush waits for them.
+    quick: [u32; 4],
     /// Added to the clock, by the tests.
     skew: Duration,
     stopped: bool,
@@ -540,7 +548,8 @@ impl Shared {
         st.stopped || st.closing
     }
 
-    /// Queues one serialised record. False when the sender has stopped or is closing.
+    /// Queues one serialised record. False when the sender has stopped or is closing, or the
+    /// record found no room.
     pub(crate) fn push(&self, kind: Kind, json: String) -> bool {
         self.enqueue(kind, json, None, None)
     }
@@ -564,15 +573,17 @@ impl Shared {
         let seq = st.next_seq;
         st.next_seq += 1;
         // Logs and spans share one cap, events, identifies and errors another: neither pushes the other out.
+        // An event or identify never pushes out an error.
         let (first, second) = if endpoint >= LOGS { (TRACES, LOGS) } else { (BATCH, ERRORS) };
         while st.queues[first].len() + st.queues[second].len() >= self.cfg.max_queue {
-            if !(st.evict(first) || st.evict(second)) {
-                break;
+            if !(st.evict(first) || (kind == Kind::Error && st.evict(second))) {
+                st.record("queue_overflow", kind.category(), 1);
+                return false;
             }
         }
         if !st.make_room(kind, json.len(), self.cfg.max_queue_bytes) {
             st.record("queue_overflow", kind.category(), 1);
-            return true;
+            return false;
         }
         st.bytes += json.len();
         st.queues[endpoint].push_back(Entry { seq, kind, json, attempts: 0, later, logger });
@@ -683,14 +694,17 @@ impl Shared {
     fn run(&self) {
         let mut tick = self.lock().now();
         loop {
-            let (closing, bound, retry) = {
+            let (closing, bound, retry, config) = {
                 let mut st = self.lock();
                 loop {
                     let now = st.now();
                     let full = st.queues.iter().any(|q| q.len() >= self.cfg.flush_at);
                     let ping = (!st.pings.is_empty()).then(|| st.ping_retry.unwrap_or(now));
                     let beat = st.beats.iter().map(|b| b.due).min();
-                    let next = [ping, beat, st.retry_at, Some(tick + self.cfg.interval)].into_iter().flatten().min();
+                    let next = [ping, beat, st.retry_at, st.config_at, Some(tick + self.cfg.interval)]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     let left = next.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
                     if st.flushes.iter().any(|f| !f.passed) || st.closing || full || left.is_zero() {
                         break;
@@ -701,7 +715,8 @@ impl Shared {
                 st.flushes.iter_mut().for_each(|f| f.passed = true);
                 let now = st.now();
                 let retry = st.retry_at.take_if(|at| *at <= now).is_some();
-                (st.closing, st.next_seq, retry)
+                let config = st.config_at.take_if(|at| *at <= now).is_some();
+                (st.closing, st.next_seq, retry, config)
             };
             self.cfg.diag.write_later();
             self.finish_later();
@@ -728,8 +743,10 @@ impl Shared {
                 continue;
             }
             let waiting = st.pings.front().map_or(u64::MAX, |p| p.seq);
-            let (ready, later): (Vec<Flush>, Vec<Flush>) =
-                std::mem::take(&mut st.flushes).into_iter().partition(|f| f.passed && (closing || waiting >= f.pings));
+            let quick = st.quick.iter().any(|q| *q > 0);
+            let (ready, later): (Vec<Flush>, Vec<Flush>) = std::mem::take(&mut st.flushes)
+                .into_iter()
+                .partition(|f| f.passed && (closing || (waiting >= f.pings && !quick)));
             st.flushes = later;
             for flush in ready {
                 let pending = st.queues.iter().flatten().any(|e| (flush.lower..flush.upto).contains(&e.seq));
@@ -748,6 +765,10 @@ impl Shared {
                 }
                 st.exited = true;
                 return;
+            }
+            drop(st);
+            if config {
+                self.fetch_config();
             }
         }
     }
@@ -1004,7 +1025,6 @@ impl Shared {
 
     fn send_chunk(&self, endpoint: usize, mut chunk: Vec<Entry>) -> Outcome {
         let (body, taken) = self.body(endpoint, &chunk);
-        let mut inline_retries = 0;
         let diag = &self.cfg.diag;
         loop {
             let response = self.post(endpoint, body.clone());
@@ -1025,6 +1045,7 @@ impl Shared {
                         st.holds.remove(category);
                     }
                     st.batch[endpoint] = None;
+                    st.quick[endpoint] = 0;
                     let refused = rejected(endpoint, &chunk, &json);
                     st.discard(chunk.into_iter().filter(|e| refused.contains(&e.seq)), "invalid");
                     drop(st);
@@ -1073,6 +1094,12 @@ impl Shared {
                             "billing",
                             "the monthly cap was reached; sending pauses, checking again at most every six hours",
                         );
+                    } else if status == 403 {
+                        diag.log(
+                            Level::Warn,
+                            "otlp_refused",
+                            &format!("{} was refused (403); logs and spans wait an hour", PATHS[endpoint]),
+                        );
                     } else {
                         diag.debug(&format!("rate limited on {}; holding {}", PATHS[endpoint], categories.join(", ")));
                     }
@@ -1092,26 +1119,30 @@ impl Shared {
                     );
                     return Outcome::Stop;
                 }
+                Decision::Retry { wait: 0, .. } if endpoint >= LOGS && st.quick[endpoint] < 2 && !st.closing => {
+                    st.quick[endpoint] += 1;
+                    let until = st.now() + Duration::from_millis(200 << st.quick[endpoint]);
+                    for category in CATEGORIES[endpoint] {
+                        st.holds.insert(category, Hold { until, strikes: 0, local: false });
+                    }
+                    st.retry_at = Some(st.retry_at.map_or(until, |at| at.min(until)));
+                    st.requeue(endpoint, chunk);
+                    return Outcome::Stop;
+                }
                 Decision::Retry { wait, floor } => {
-                    if endpoint >= LOGS && inline_retries < 2 && !st.stopped && !st.closing {
-                        inline_retries += 1;
-                        drop(st);
-                        let pause =
-                            Duration::from_millis(200 << inline_retries).max(Duration::from_secs(wait.max(floor)));
-                        std::thread::sleep(pause.min(Duration::from_secs(2)));
-                        continue;
-                    }
-                    if status == 0 {
-                        // A timeout or a reset: half as much has a better chance on a slow link.
-                        st.batch[endpoint] = Some((chunk.len() / 2).max(1));
-                    }
+                    st.quick[endpoint] = 0;
                     let mut attempts = 0;
-                    for entry in &mut chunk {
-                        entry.attempts += 1;
-                        attempts = attempts.max(entry.attempts);
+                    if status == 0 {
+                        // A timeout or a reset: half as much has a better chance on a slow link. An
+                        // outage spends no attempts; the queue's caps bound what waits it out.
+                        st.batch[endpoint] = Some((chunk.len() / 2).max(1));
+                    } else {
+                        for entry in &mut chunk {
+                            entry.attempts += 1;
+                            attempts = attempts.max(entry.attempts);
+                        }
                     }
-                    let budget = if status == 0 { MAX_NETWORK_ATTEMPTS } else { MAX_ATTEMPTS };
-                    if attempts >= budget {
+                    if attempts >= MAX_ATTEMPTS {
                         let n = chunk.len();
                         st.discard(chunk, "send_error");
                         drop(st);
@@ -1222,13 +1253,18 @@ impl Shared {
             url: format!("{}/v1/config", self.cfg.host),
             headers: vec![("Authorization", format!("Bearer {}", self.cfg.key))],
             body: Vec::new(),
-            timeout: self.cfg.timeout,
+            timeout: self.cfg.timeout.min(CONFIG_WAIT),
         });
         match Value::parse(&response.body) {
             Some(config) if response.status == 200 && config.is_object() => {
                 *self.remote.write().unwrap_or_else(|e| e.into_inner()) = Some(config);
             }
             _ => self.cfg.diag.debug(&format!("remote config unavailable ({}); local options apply", response.status)),
+        }
+        if response.status == 0 {
+            let mut st = self.lock();
+            let at = st.now() + CONFIG_RETRY;
+            st.config_at = Some(at);
         }
     }
 }
@@ -1290,9 +1326,17 @@ fn decide(endpoint: usize, response: &HttpResponse) -> Decision {
         401 | 403 if !otlp && !enveloped => Decision::NotIngest,
         401 => Decision::Shutdown(code),
         403 if !otlp => Decision::Shutdown(code),
+        // A cap, a full disk or a key without the otlp scope: none ends sooner than an hour.
+        403 => Decision::Hold { wait: MAX_HOLD, categories: CATEGORIES[LOGS..].concat(), billing: false },
         413 => Decision::Split,
         429 if !otlp => {
-            let billing = code == "monthly_cap_exceeded" || code == "monthly_error_cap_exceeded";
+            let billing = matches!(
+                code.as_str(),
+                "monthly_cap_exceeded"
+                    | "monthly_error_cap_exceeded"
+                    | "project_monthly_cap_exceeded"
+                    | "project_monthly_error_cap_exceeded"
+            );
             let (named_wait, named) = rate_limit_categories(response.header("x-ratelimit-categories"));
             let wait = if named_wait > 0 { named_wait } else { self::retry_after(response) };
             let wait = match (billing, wait) {
@@ -1490,6 +1534,32 @@ mod tests {
         assert!(server.join().unwrap().to_lowercase().contains("user-agent: tasalio-rust/"));
     }
 
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn an_apps_client_that_follows_a_redirect_reports_it() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/batch", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (end, answer) in [
+                ("\r\n\r\n{}", "302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0"),
+                ("\r\n\r\n", "202 Accepted\r\ncontent-length: 2"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                while !String::from_utf8_lossy(&got).contains(end) {
+                    let n = stream.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                write!(stream, "HTTP/1.1 {answer}\r\nconnection: close\r\n\r\n{{}}").unwrap();
+            }
+        });
+        let make: crate::options::ReqwestClient = Arc::new(|| ::reqwest::blocking::Client::builder().build());
+        let response = reqwest_transport(Some(make), Arc::new(Diag::new(None, false)))(request(url));
+        server.join().unwrap();
+        assert!(matches!(decide(BATCH, &response), Decision::Shutdown(code) if code == "redirect"));
+    }
+
     #[cfg(feature = "hyper")]
     #[test]
     fn hyper_sends() {
@@ -1504,6 +1574,21 @@ mod tests {
         let response = transport(request(url));
         assert_eq!((response.status, response.body), (202, b"{}".to_vec()));
         assert!(server.join().unwrap().to_lowercase().contains("user-agent: tasalio-rust/"));
+    }
+
+    #[test]
+    fn project_caps_hold_like_the_monthly_cap_and_an_otlp_403_holds_logs_and_spans_an_hour() {
+        let refused = |status, code: &str| HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: crate::json!({ "error": code }).to_string().into_bytes(),
+        };
+        for code in ["project_monthly_cap_exceeded", "project_monthly_error_cap_exceeded"] {
+            let decision = decide(BATCH, &refused(429, code));
+            assert!(matches!(decision, Decision::Hold { wait: MONTHLY_HOLD, billing: true, .. }), "{code}");
+        }
+        let held = Decision::Hold { wait: MAX_HOLD, categories: vec!["log", "span"], billing: false };
+        assert_eq!(decide(TRACES, &refused(403, "otlp_scope_required")), held);
     }
 
     #[test]

@@ -39,9 +39,10 @@ impl Middleware for TasalioMiddleware {
         Self: 'async_trait,
     {
         let outgoing = self.client.outgoing(req.method().as_str(), req.url().as_str());
-        for (name, value) in outgoing.headers() {
-            if let Ok(value) = HeaderValue::from_str(value) {
-                req.headers_mut().insert(*name, value);
+        let app = req.headers().iter().filter_map(|(k, v)| Some((k.as_str(), v.to_str().ok()?)));
+        for (name, value) in outgoing.headers_with(app) {
+            if let Ok(value) = HeaderValue::from_str(&value) {
+                req.headers_mut().insert(name, value);
             }
         }
         Box::pin(async move {

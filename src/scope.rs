@@ -23,6 +23,8 @@ pub(crate) struct Scope {
     pub breadcrumbs: VecDeque<Value>,
     pub request: Option<Value>,
     pub route: Option<String>,
+    /// An error was reported in this unit of work, so its 5xx answer is explained.
+    pub reported: bool,
 }
 
 impl Scope {

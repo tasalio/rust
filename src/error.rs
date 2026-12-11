@@ -29,8 +29,8 @@ const MACHINERY: [&str; 14] = [
     "backtrace::",
 ];
 
-/// Crates whose frames are not the app's when there is no file path to tell.
-const NOT_APP: [&str; 16] = [
+/// Crates and runtime symbols whose frames are not the app's when there is no file path to tell.
+const NOT_APP: [&str; 26] = [
     "std::",
     "core::",
     "alloc::",
@@ -40,12 +40,22 @@ const NOT_APP: [&str; 16] = [
     "h2::",
     "tower::",
     "axum::",
-    "actix_",
-    "futures",
-    "tracing",
+    "actix_web::",
+    "actix_http::",
+    "actix_server::",
+    "actix_service::",
+    "actix_rt::",
+    "futures::",
+    "futures_util::",
+    "futures_core::",
+    "futures_executor::",
+    "tracing::",
+    "tracing_core::",
+    "tracing_subscriber::",
     "tasalio::",
     "__rust",
-    "rust_",
+    "rust_begin_unwind",
+    "rust_panic",
     "_start",
 ];
 
@@ -173,12 +183,14 @@ fn parse_location(location: &str) -> Option<Location> {
     }
 }
 
+/// Not the toolchain's sources, nor a dependency under any `CARGO_HOME` (`~/.cargo`, or
+/// `/usr/local/cargo` in the official Docker images).
 fn in_app_file(file: &str) -> bool {
+    let file = file.replace('\\', "/");
     !(file.starts_with("/rustc/")
-        || file.contains("/.cargo/registry/")
-        || file.contains("/.cargo/git/")
-        || file.contains("/rustlib/")
-        || file.contains("\\.cargo\\registry\\"))
+        || file.contains("/registry/src/")
+        || file.contains("/git/checkouts/")
+        || file.contains("/rustlib/"))
 }
 
 pub(crate) const MAX_LINE: usize = 256;
@@ -256,6 +268,13 @@ mod tests {
         let err = anyhow::anyhow!("boom").context("while saving");
         let names: Vec<String> = exceptions(err.as_ref()).iter().map(|e| e["type"].to_string()).collect();
         assert_eq!(names, [r#""Error""#, r#""Error""#]);
+    }
+
+    #[test]
+    fn in_app_knows_any_cargo_home_and_only_whole_crate_names() {
+        let text = "   0: tokio::rt\n             at /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.0/src/rt.rs:3:1\n   1: dep::f\n             at C:\\Users\\x\\.cargo\\git\\checkouts\\dep-1\\src\\lib.rs:1:1\n   2: futures_app::run\n   3: tracing_setup::init\n   4: rust_service::main\n   5: futures_util::poll\n";
+        let in_app: Vec<bool> = parse(text, &Options::default()).iter().map(|f| f["in_app"] == true).collect();
+        assert_eq!(in_app, [false, true, true, true, false, false]);
     }
 
     #[test]

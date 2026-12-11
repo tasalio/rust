@@ -503,7 +503,13 @@ fn exec<'a>(env: &'a Env, step: &'a Value, args: &'a [Value]) -> Fut<'a, Result<
             "hostFetch" => {
                 let url = text(&arg(0));
                 let out = client.outgoing("GET", &url);
-                let headers = out.headers().iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+                let app: Vec<(String, String)> =
+                    arg(1).as_object().into_iter().flatten().map(|(k, v)| (k.clone(), text(v))).collect();
+                let mut headers = app.clone();
+                for (name, value) in out.headers_with(app.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    headers.push((name.to_owned(), value));
+                }
                 wire.host.lock().unwrap().push((url, headers));
                 out.finish(Some(200));
             }

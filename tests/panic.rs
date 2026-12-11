@@ -15,6 +15,10 @@ impl fmt::Display for PanicsWhenShown {
     }
 }
 
+fn worker_boom() {
+    panic!("worker boom")
+}
+
 #[test]
 fn panic_hook() {
     let errors: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -25,6 +29,8 @@ fn panic_hook() {
             .key("tsl_sk_test")
             .host("http://ingest.test")
             .flush_interval_ms(60_000)
+            .shutdown_timeout_ms(3_000)
+            .before_send_log(|_| panic!("hook boom"))
             .before_send(move |error| {
                 threads.lock().unwrap().push(std::thread::current().name().unwrap_or("").to_owned());
                 Some(error)
@@ -33,6 +39,9 @@ fn panic_hook() {
                 let body = common::text(&req.body);
                 if body.contains("transport_boom") {
                     panic!("transport boom");
+                }
+                if body.contains("slow_event") {
+                    std::thread::sleep(Duration::from_secs(2));
                 }
                 if req.url.ends_with("/v1/errors") {
                     let body: Value = body.parse().unwrap();
@@ -45,7 +54,7 @@ fn panic_hook() {
         errors.lock().unwrap().iter().map(|e| e["exceptions"][0]["value"].as_str().unwrap().to_owned()).collect()
     };
 
-    let _ = std::thread::spawn(|| panic!("worker boom")).join();
+    let _ = std::thread::spawn(worker_boom).join();
     assert_eq!(values(), ["worker boom"], "the hook flushes before it returns");
     let error = errors.lock().unwrap()[0].clone();
     assert_eq!((error["level"].as_str(), error["mechanism"]["handled"].as_bool()), (Some("fatal"), Some(false)));
@@ -67,4 +76,13 @@ fn panic_hook() {
     tasalio::client().track("transport_boom", ());
     tasalio::client().flush(Some(Duration::from_secs(2)));
     assert_eq!(values(), ["worker boom", "display boom"], "the sender's own panic is not the app's");
+
+    tasalio::client().log(tasalio::Level::Error, "logged", ());
+    tasalio::client().flush(Some(Duration::from_secs(2)));
+    assert_eq!(values(), ["worker boom", "display boom"], "a hook's panic is not the app's");
+
+    tasalio::client().track("slow_event", ());
+    let started = std::time::Instant::now();
+    let _ = std::thread::spawn(worker_boom).join();
+    assert!(started.elapsed() < Duration::from_secs(1), "a repeat that is not sent flushed: {:?}", started.elapsed());
 }

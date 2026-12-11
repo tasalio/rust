@@ -11,7 +11,7 @@
         },
         {
             "name": "url_userinfo",
-            "pattern": "([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@",
+            "pattern": "([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s:@]*:[^/\\s?#]*@",
             "flags": "",
             "replace": "$1[Filtered]@"
         },
@@ -62,7 +62,7 @@
         }
     ],
     "checks": {
-        "credential": "Group 2 holds a digit or one of . _ ~ + / = -, so prose such as \"Bearer authentication\" stays.",
+        "credential": "Group 2 holds a digit, one of . _ ~ + / = -, or an uppercase letter after its first character together with a lowercase letter, so prose such as \"Bearer authentication\" or \"Basic Housekeeping\" stays.",
         "luhn": "The match's digits, 13 to 19 of them, pass the Luhn check, and the match neither starts right after nor ends right before a decimal point with a digit beyond it.",
         "iban_mod97": "Without spaces it is 15 to 34 characters, and moving the first four to the end and reading letters as 10 to 35 leaves 1 modulo 97."
     }

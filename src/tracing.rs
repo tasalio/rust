@@ -132,6 +132,12 @@ fn level(level: &::tracing::Level) -> Level {
     }
 }
 
+/// A span from another trace than the current unit of work's, such as tower-http's `TraceLayer`
+/// span begun before the request's scope: the unit of work's trace wins.
+fn foreign(client: &Client, data: &SpanData) -> bool {
+    scope::entry(client).and_then(|e| e.trace).is_some_and(|t| t.trace_id != data.trace_id)
+}
+
 impl TasalioLayer {
     fn apply(&self, fields: Fields, data: &mut SpanData) {
         data.attributes.extend(fields.attributes);
@@ -153,11 +159,12 @@ where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        if ours() {
+        if ours() || self.client.live().is_none() {
             return;
         }
         let Some(span) = ctx.span(id) else { return };
         let parent = span.scope().skip(1).find_map(|p| p.extensions().get::<SpanData>().map(SpanData::child));
+        let parent = parent.filter(|p| !foreign(&self.client, p));
         let live = self.client.live_for("traces").is_some();
         let mut fields = Fields::default();
         if live && parent.as_ref().is_none_or(|p| p.sampled) {
@@ -209,7 +216,11 @@ where
         let client = &self.client;
         let logs = self.logs && client.logs_at(level);
         let breadcrumbs = self.breadcrumbs && level >= Level::Info;
-        if (level < Level::Error && !logs && !breadcrumbs) || meta.target().starts_with("tasalio") || ours() {
+        // The SDK's own lines go out under the target `tasalio`.
+        if (level < Level::Error && !logs && !breadcrumbs) || meta.target() == "tasalio" || ours() {
+            return;
+        }
+        if client.live().is_none() {
             return;
         }
         let mut fields = Fields::default();
@@ -219,7 +230,7 @@ where
             let mut ext = s.extensions_mut();
             let data = ext.get_mut::<SpanData>()?;
             data.error |= level >= Level::Error && !data.ok;
-            Some((Some(data.trace_id.clone()), Some(data.span_id.clone())))
+            (!foreign(client, data)).then(|| (Some(data.trace_id.clone()), Some(data.span_id.clone())))
         });
         let (trace_id, span_id) = ids.unwrap_or_else(|| client.trace_ids());
         let mut attributes = fields.attributes;

@@ -84,7 +84,7 @@ logs and traces stay off. Without a key the SDK logs one error and does nothing.
 | `actix` | `actix::Tasalio` middleware: the same for actix-web, and 5xx errors captured |
 | `tracing` | `tracing::layer(&client)`: events become OTLP logs and breadcrumbs, spans become traces; an `ERROR` event with an `error` field also becomes an error |
 | `anyhow`, `eyre` | `capture_anyhow`, `capture_eyre`, with the backtrace those errors carry |
-| `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls |
+| `reqwest-middleware` | `reqwest::TasalioMiddleware`: CLIENT spans and `traceparent`/`baggage` on outgoing calls; a `traceparent` the app set is kept, and its `baggage` gains the identity once |
 | `tokio-cron-scheduler` | `scheduler::job(&client, schedule, handle, run)` and `scheduler::every(&client, interval, handle, run)`: a job that checks in under its handle and sends its schedule |
 
 Besides the integrations you turn on, the crate has one dependency: `flate2`, the rust-lang
@@ -157,7 +157,7 @@ Each request gets its own scope: user, tags and breadcrumbs set in a handler sta
 The layer reads `traceparent` and `baggage` (`tasalio.device_id`, `tasalio.session_id`), then the
 `tsl_did` and `tsl_ses` cookies, so a visitor's device and session from the browser SDK reach your
 server's errors and events. A panic in a handler is reported unhandled; a 5xx answer marks the span
-as an error. Of the request's headers only `accept`, `accept-language`, `content-length`,
+as an error, and one that no error reported in the request explains is reported as `HttpError`. Of the request's headers only `accept`, `accept-language`, `content-length`,
 `content-type`, `host`, `referer` and `user-agent` are sent, unless `send_default_pii` is on. The
 path is sent as its route (`/users/{id}`); without one, ids, emails and token-like segments become
 `*`. Outgoing URLs lose their userinfo and query, and are reduced the same way. The layer works inside or outside `tower_http::trace::TraceLayer`.
@@ -222,14 +222,21 @@ tokio::spawn(tasalio::bind(async move { send_receipt().await }));
 ```
 
 Outside a request, `client.enter_scope(|| ..)` (or `enter_scope_async`) starts a fresh scope and
-trace for one unit of work, such as a queue message. To carry the request's trace into a job, store
-`client.traceparent()` with it and run the job in `continue_trace`:
+trace for one unit of work, such as a queue message. To carry the request's trace and identity
+(device, session and user) into a job, store `client.propagation_headers()` with it and run the job
+in `continue_from_headers`:
 
 ```rust,ignore
-queue.push(Job { traceparent: tasalio.traceparent(), ..job });
+let headers: Vec<(String, String)> =
+    tasalio.propagation_headers().into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+queue.push(Job { headers, ..job });
 // in the worker
-tasalio.continue_trace_async(&job.traceparent.unwrap_or_default(), async move { run(job).await }).await;
+let headers = std::mem::take(&mut job.headers);
+let headers = headers.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+tasalio.continue_from_headers_async(headers, async move { run(job).await }).await;
 ```
+
+`traceparent()` and `continue_trace` carry the trace alone.
 
 Create spans for the job inside the future, as `async move { .. }` does, so they start in the
 continued trace.
@@ -386,7 +393,7 @@ Every option has a default. `TASALIO_KEY`, `TASALIO_HOST`, `TASALIO_ENABLED`, `T
 | `ignore_errors` | | Errors whose type or message contains one of these are dropped |
 | `before_send`, `before_track`, `before_breadcrumb`, `before_send_log`, `before_send_span` | | Change a record (as JSON) or return `None` to drop it |
 | `default_integrations` | `true` | The panic hook |
-| `trace_propagation_targets` | none | Hosts that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
+| `trace_propagation_targets` | none | Hosts, and their subdomains, that get `traceparent` and `baggage` from `outgoing` and the reqwest middleware |
 | `tag` | | A tag on every error; call once per tag |
 | `logger` | `tracing` with target `tasalio` once it has a subscriber, else stderr | Where the SDK's own messages go |
 | `transport` | reqwest | Your own HTTP sender, or `hyper::transport(client)` |

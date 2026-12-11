@@ -1,6 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/tasalio/spec/main/schema/tasalio-spec.schema.json",
-  "spec": "1.5.1",
+  "spec": "1.6.0",
   "lib": "tasalio-rust",
   "runtimes": [
     "server"
@@ -11,7 +11,8 @@
     "otlp",
     "heartbeats",
     "scheduler",
-    "config"
+    "config",
+    "propagation"
   ],
   "skipped": {
     "V8 / Chrome": "JavaScript engine stack strings; Rust frames come from std::backtrace and are parsed and tested in src/error.rs",

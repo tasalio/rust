@@ -441,13 +441,17 @@ impl Client {
         &self.inner.config.opts
     }
 
-    /// The sender of this process: after a fork the child starts a new one with an empty queue,
-    /// and the parent keeps its own.
+    /// The sender of this process: after a fork the child of an open client starts a new one
+    /// with an empty queue, and the parent keeps its own. A lock another thread held at the fork
+    /// is never released in the child, so the child only tries the parent's.
     pub(crate) fn shared(&self) -> Option<Arc<Shared>> {
         let mut slot = lock(self.inner.sender.as_ref()?);
         let pid = std::process::id();
         if slot.0 != pid {
-            let remote = slot.1.remote.read().unwrap_or_else(|e| e.into_inner()).clone();
+            if self.is_closed() {
+                return None;
+            }
+            let remote = slot.1.remote.try_read().map_or(None, |r| r.clone());
             let child = Shared::start(slot.1.cfg.clone(), Some(remote));
             std::mem::forget(std::mem::replace(&mut *slot, (pid, child)));
         }
@@ -460,7 +464,7 @@ impl Client {
     }
 
     /// The sender, unless the client is inert: disabled, without a key, or turned off by the server.
-    fn live(&self) -> Option<Arc<Shared>> {
+    pub(crate) fn live(&self) -> Option<Arc<Shared>> {
         let shared = self.shared()?;
         if Self::remote(&shared, "/enabled") == json!(false) {
             return None;
@@ -526,8 +530,12 @@ impl Client {
         if shared.push(kind, record.to_string()) {
             return true;
         }
-        self.inner.diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+        self.dropped();
         false
+    }
+
+    fn dropped(&self) {
+        self.inner.diag.log(Level::Warn, "dropped", "a record was dropped: the client is closed, or its queue is full");
     }
 
     fn invalid(&self, kind: Kind, message: &str) {
@@ -601,6 +609,9 @@ impl Client {
     /// for a panic, else when there is no `before_send`.
     pub(crate) fn capture(&self, error: Captured<'_>, call: &CallOptions) -> Option<String> {
         let shared = self.live_for("errors")?;
+        if let Ok(mut scope) = self.scope().try_lock() {
+            scope.reported = true;
+        }
         let diag = &self.inner.diag;
         let opts = self.opts();
         let explicit = call.user_id.as_deref().map(valid_id);
@@ -745,7 +756,7 @@ impl Client {
             shared.push(Kind::Error, json)
         };
         if !queued {
-            diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+            self.dropped();
         }
         queued.then_some(event_id)
     }
@@ -846,7 +857,9 @@ impl Client {
         }
         let event_id = call.event_id.clone().unwrap_or_else(util::uuid);
         let mut item = json!({ "name": name, "event_id": event_id, "timestamp": timestamp(call), "payload": payload });
-        for (key, value) in [("user_id", &user), ("device_id", &device), ("session_id", &session)] {
+        let (trace_id, span_id) = self.trace_ids();
+        let ids = [("user_id", &user), ("device_id", &device), ("session_id", &session)];
+        for (key, value) in ids.into_iter().chain([("trace_id", &trace_id), ("span_id", &span_id)]) {
             if let Some(value) = value {
                 item[key] = json!(value);
             }
@@ -1037,17 +1050,17 @@ impl Client {
     /// Adopts the trace (`traceparent`) and the device and session (`baggage`, else the
     /// `tsl_did` and `tsl_ses` cookies) of an incoming request into the current scope.
     pub fn scope_from_headers<'a>(&self, headers: impl IntoIterator<Item = (&'a str, &'a str)>) {
-        let (mut traceparent, mut baggage, mut cookie) = (None, None, None);
+        let (mut traceparent, mut baggage, mut cookie) = (None, Vec::new(), Vec::new());
         for (name, value) in headers {
             match name.to_ascii_lowercase().as_str() {
                 "traceparent" => traceparent = Some(value),
-                "baggage" => baggage = Some(value),
-                "cookie" => cookie = Some(value),
+                "baggage" => baggage.push(value),
+                "cookie" => cookie.push(value),
                 _ => {}
             }
         }
-        let (b_device, b_session) = baggage.map(trace::parse_baggage).unwrap_or_default();
-        let (c_device, c_session) = cookie.map(trace::parse_cookies).unwrap_or_default();
+        let (b_device, b_session) = trace::parse_baggage(&baggage.join(","));
+        let (c_device, c_session) = trace::parse_cookies(&cookie.join(";"));
         let checked = |id: Option<String>, what: &str| {
             let id = id?;
             let valid = valid_id(&id);
@@ -1167,7 +1180,7 @@ impl Client {
                 .take(room)
                 .collect();
             if !shared.push(Kind::Span, span.otlp_text(&more)) {
-                self.inner.diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+                self.dropped();
             }
             return;
         }
@@ -1261,7 +1274,7 @@ impl Client {
     /// Starts a `CLIENT` span for an outgoing request made with any HTTP client. Add
     /// [`Outgoing::headers`] to the request, then call [`Outgoing::finish`] with the status.
     pub fn outgoing(&self, method: &str, url: &str) -> Outgoing {
-        let (method, host) = (method.to_uppercase(), trace::host_of(url).to_owned());
+        let (method, host) = (method.to_uppercase(), trace::host_of(url).to_lowercase());
         let span = self.begin_span(method.clone(), trace::CLIENT, || {
             let attributes =
                 [("http.request.method", &*method), ("url.full", &trace::reduce_url(url)), ("server.address", &host)];
@@ -1274,16 +1287,62 @@ impl Client {
         let mut headers = Vec::new();
         if targeted {
             headers.push(("traceparent", trace::traceparent(&span.trace_id, &span.span_id, span.sampled)));
-            let (device, session) = self.read(|s| (s.device_id.clone(), s.session_id.clone()));
-            let baggage: Vec<String> = [("tasalio.device_id", device), ("tasalio.session_id", session)]
-                .into_iter()
-                .filter_map(|(k, v)| Some(format!("{k}={}", util::percent_encode(&v?))))
-                .collect();
-            if !baggage.is_empty() {
-                headers.push(("baggage", baggage.join(",")));
-            }
+            headers.extend(self.baggage(false).map(|b| ("baggage", b)));
         }
         Outgoing { headers, guard: SpanGuard { client: self.clone(), span: Some(span) } }
+    }
+
+    /// The scope's `tasalio.*` baggage members, the user's too for a job; `None` without identity.
+    fn baggage(&self, with_user: bool) -> Option<String> {
+        let ids = self.read(|s| {
+            [
+                ("tasalio.device_id", s.device_id.clone()),
+                ("tasalio.session_id", s.session_id.clone()),
+                ("tasalio.user_id", s.user_id.clone().filter(|_| with_user)),
+            ]
+        });
+        let members: Vec<String> =
+            ids.into_iter().filter_map(|(k, v)| Some(format!("{k}={}", util::percent_encode(&v?)))).collect();
+        (!members.is_empty()).then(|| members.join(","))
+    }
+
+    /// The `traceparent` and `baggage` (device, session and user) of the current unit of work,
+    /// to store with a queued job and hand to [`continue_from_headers`](Self::continue_from_headers).
+    pub fn propagation_headers(&self) -> Vec<(&'static str, String)> {
+        let traceparent = self.traceparent().map(|t| ("traceparent", t));
+        traceparent.into_iter().chain(self.baggage(true).map(|b| ("baggage", b))).collect()
+    }
+
+    /// Runs `f` as a new unit of work, like [`enter_scope`](Self::enter_scope), in the trace and
+    /// with the identity of `headers` from [`propagation_headers`](Self::propagation_headers).
+    pub fn continue_from_headers<'a, R>(
+        &self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        scope::run(self.resumed(headers), f)
+    }
+
+    /// The async form of [`continue_from_headers`](Self::continue_from_headers).
+    pub fn continue_from_headers_async<'a, F: Future>(
+        &self,
+        headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+        future: F,
+    ) -> ScopeFuture<F> {
+        ScopeFuture::new(self.resumed(headers), future)
+    }
+
+    fn resumed<'a>(&self, headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<Entry> {
+        let headers: Vec<(&str, &str)> = headers.into_iter().collect();
+        scope::run(scope::with_entry(Entry { trace: None, ..self.fresh() }), || {
+            self.scope_from_headers(headers.iter().copied());
+            let baggage = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("baggage")).map(|(_, v)| *v);
+            let user = trace::baggage_member(&baggage.collect::<Vec<_>>().join(","), "tasalio.user_id");
+            if let Some(user) = user.as_deref().and_then(valid_id) {
+                lock(&self.scope()).user_id = Some(user);
+            }
+            scope::current()
+        })
     }
 
     /// Opens a request's unit of work: a fresh scope from the headers and a `SERVER` span.
@@ -1441,7 +1500,7 @@ impl Client {
         if let Some(mut record) = hook(&self.inner.diag, &self.opts().before_send_log, record) {
             self.inner.redactor.finish_otlp(&mut record);
             if !shared.push_log(record.to_string(), logger) {
-                self.inner.diag.log(Level::Warn, "closed", "the client is closed or stopped; a record was dropped");
+                self.dropped();
             }
         }
     }
@@ -1774,6 +1833,33 @@ impl Outgoing {
         &self.headers
     }
 
+    /// [`headers`](Self::headers) for a request that already carries `app`'s headers, each to
+    /// set in place of the request's own: a `traceparent` the app set is kept, and a `baggage`
+    /// the app set keeps its members and gains Tasalio's once.
+    pub fn headers_with<'a>(&self, app: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<(&'static str, String)> {
+        let (mut traceparent, mut baggage) = (false, Vec::new());
+        for (name, value) in app {
+            if name.eq_ignore_ascii_case("traceparent") {
+                traceparent = true;
+            } else if name.eq_ignore_ascii_case("baggage") {
+                let own = |m: &&str| m.trim_start().starts_with("tasalio.");
+                baggage.extend(value.split(',').filter(|m| !m.trim().is_empty() && !own(m)).map(str::trim));
+            }
+        }
+        let mut headers = Vec::new();
+        for (name, value) in &self.headers {
+            match *name {
+                "traceparent" if traceparent => {}
+                "baggage" => {
+                    baggage.push(value);
+                    headers.push(("baggage", baggage.join(",")));
+                }
+                _ => headers.push((*name, value.clone())),
+            }
+        }
+        headers
+    }
+
     /// Ends the span with the response status, or `None` when no response came.
     pub fn finish(mut self, status: Option<u16>) {
         if let Some(span) = self.guard.span.as_mut() {
@@ -1807,6 +1893,21 @@ impl RequestUnit {
     /// The response status, or `None` when there was none; the span ends when the unit drops.
     pub(crate) fn finish(&mut self, status: Option<u16>) {
         self.status = status;
+    }
+
+    /// Reports a 5xx answer no error of the request explains, as the framework's: axum turns a
+    /// handler's error into a response and keeps nothing else of it.
+    pub(crate) fn report_status(&self) {
+        let Some(status) = self.status.filter(|s| *s >= 500) else { return };
+        self.run(|| {
+            let request = self.client.read(|s| (!s.reported).then(|| s.request.clone()).flatten());
+            let Some(request) = request else { return };
+            let at = format!("{} {}", request["method"].as_str().unwrap_or(""), request["url"].as_str().unwrap_or(""));
+            let exception = error::exception("HttpError", &format!("{at} answered {status}"));
+            let mut error = Captured::new(vec![exception], Stack::None, "framework");
+            (error.at, error.synthetic) = (at, true);
+            self.client.capture(error, &CallOptions { handled: Some(false), ..CallOptions::default() });
+        });
     }
 }
 
@@ -2192,5 +2293,47 @@ mod tests {
             let unit = case["unit"].as_str().unwrap();
             assert!((util::sample_hash(unit) - case["hash"].as_f64().unwrap()).abs() < 1e-12, "{unit}");
         }
+    }
+
+    #[test]
+    fn a_job_carries_the_trace_and_identity_and_repeated_headers_are_joined() {
+        let client = Client::new(Options::new().key("tsl_sk_test").transport(|_| crate::HttpResponse::default()));
+        let headers = client.enter_scope(|| {
+            client.scope_from_headers([
+                ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+                ("baggage", "vendor=1"),
+                ("baggage", "tasalio.device_id=d1"),
+                ("cookie", "a=1"),
+                ("cookie", "tsl_ses=s1.1.2"),
+            ]);
+            client.set_user(Some("u1"));
+            client.propagation_headers()
+        });
+        let resumed = client.continue_from_headers(headers.iter().map(|(k, v)| (*k, v.as_str())), || {
+            let ids = client.read(|s| [s.user_id.clone(), s.device_id.clone(), s.session_id.clone()]);
+            (client.trace_ids().0, ids)
+        });
+        let some = |s: &str| Some(s.to_owned());
+        assert_eq!(resumed, (some("4bf92f3577b34da6a3ce929d0e0e4736"), [some("u1"), some("d1"), some("s1")]));
+    }
+
+    #[test]
+    fn a_public_key_sends_no_otlp() {
+        let client = Client::new(Options::new().key("tsl_pk_test").transport(|_| crate::HttpResponse::default()));
+        assert!(client.live_for("logs").is_none() && client.live_for("traces").is_none());
+        assert!(client.live_for("events").is_some());
+    }
+
+    #[test]
+    fn a_later_config_restores_the_codes_own_values() {
+        let client = Client::new(Options::new().key("tsl_sk_test").transport(|_| crate::HttpResponse::default()));
+        let shared = client.shared().unwrap();
+        let set = |config: Value| *shared.remote.write().unwrap() = Some(config);
+        set(json!({ "services": { "logs": false }, "traces_sample_rate": 0.1 }));
+        assert!(client.live_for("logs").is_none());
+        assert_eq!(client.rate(Some(&shared), Some(0.5), "/traces_sample_rate"), 0.1);
+        set(json!({ "traces_sample_rate": 0.9 }));
+        assert!(client.live_for("logs").is_some());
+        assert_eq!(client.rate(Some(&shared), Some(0.5), "/traces_sample_rate"), 0.5);
     }
 }

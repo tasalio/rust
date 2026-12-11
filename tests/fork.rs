@@ -44,3 +44,27 @@ fn a_forked_child_sends_its_own_records_only() {
     let sent = bodies.lock().unwrap().clone();
     assert!(sent.contains("in_parent") && !sent.contains("in_child"));
 }
+
+#[test]
+fn a_closed_client_stays_closed_in_a_forked_child() {
+    let bodies: Arc<Mutex<String>> = Arc::default();
+    let seen = bodies.clone();
+    let client =
+        Client::new(Options::new().key("tsl_sk_test").host("http://ingest.test").transport(move |req: HttpRequest| {
+            seen.lock().unwrap().push_str(&common::text(&req.body));
+            HttpResponse { status: 202, ..Default::default() }
+        }));
+    assert!(client.close(Some(Duration::from_secs(5))));
+    // SAFETY: the child only uses the client, then leaves with _exit.
+    let pid = unsafe { fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        client.track("in_child", ());
+        client.flush(Some(Duration::from_secs(1)));
+        let ok = !bodies.lock().unwrap().contains("in_child");
+        unsafe { _exit(if ok { 0 } else { 1 }) }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0, "the closed client sent from the child");
+}

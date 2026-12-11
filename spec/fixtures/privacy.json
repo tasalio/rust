@@ -471,6 +471,41 @@
             "out": "bind failed for svc:[Filtered]@ldap"
         },
         {
+            "name": "text: a connection string with an empty user",
+            "capability": "common",
+            "kind": "text",
+            "in": "redis error at redis://:hunter2pw@cache:6379",
+            "out": "redis error at redis://[Filtered]@cache:6379"
+        },
+        {
+            "name": "text: a password holding an @",
+            "capability": "common",
+            "kind": "text",
+            "in": "could not connect to postgres://app:p@ssw0rd@db:5432/main",
+            "out": "could not connect to postgres://[Filtered]@db:5432/main"
+        },
+        {
+            "name": "text: an @ in the query keeps the host",
+            "capability": "common",
+            "kind": "text",
+            "in": "GET https://x.example.com:443?e=a@b.com failed",
+            "out": "GET https://x.example.com:443?e=a@b.com failed"
+        },
+        {
+            "name": "text: letters-only basic credentials",
+            "capability": "common",
+            "kind": "text",
+            "in": "Authorization: Basic dXNlcjpwYXNz",
+            "out": "Authorization: Basic [Filtered]"
+        },
+        {
+            "name": "text: prose after Basic stays",
+            "capability": "common",
+            "kind": "text",
+            "in": "Basic housekeeping tasks are done",
+            "out": "Basic housekeeping tasks are done"
+        },
+        {
             "name": "page: a reset token segment goes",
             "capability": "browser",
             "kind": "page",

@@ -44,7 +44,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 /// This crate's version, sent as `$lib_version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The SDK spec version this crate implements.
-pub const SPEC: &str = "1.5.0";
+pub const SPEC: &str = "1.6.0";
 
 static GLOBAL: RwLock<Option<Client>> = RwLock::new(None);
 
@@ -146,10 +146,12 @@ pub fn install_panic_hook() {
 }
 
 /// Reports the panic to each client, then flushes within `shutdown_timeout_ms`, as the process
-/// may be about to die. Panics on the SDK's own threads are not the app's and are skipped. The
-/// stack is resolved, and `before_send` and the SDK's log lines run, on the sender thread.
+/// may be about to die. Panics on the SDK's own threads, and in the app's hooks, logger and
+/// transport, which the SDK catches, are not the app's and are skipped. A repeat that is not
+/// sent flushes nothing. The stack is resolved, and `before_send` and the SDK's log lines run,
+/// on the sender thread.
 fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
-    if scope::on_sdk_thread() || scope::set_panic_hook(true) {
+    if scope::on_sdk_thread() || scope::in_callback() || scope::set_panic_hook(true) {
         return;
     }
     let message = error::panic_message(info.payload());
@@ -168,8 +170,19 @@ fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
         }
         error.exceptions.push(exception);
         error.level = "fatal";
-        client.capture(error, &call);
-        client.flush(None);
+        if client.capture(error, &call).is_some() {
+            client.flush(None);
+        }
     }
     scope::set_panic_hook(false);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spec_is_the_vendored_version() {
+        let manifest: crate::Value = include_str!("../tasalio-spec.json").parse().unwrap();
+        assert_eq!(super::SPEC, include_str!("../spec/VERSION").trim());
+        assert_eq!(manifest["spec"].as_str(), Some(super::SPEC));
+    }
 }

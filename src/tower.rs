@@ -1,5 +1,6 @@
 //! Tower middleware for Axum, Tonic and any `http` service: each request is a unit of work
-//! with its own scope, identity from `baggage` or the `tsl_*` cookies, and a `SERVER` span.
+//! with its own scope, identity from `baggage` or the `tsl_*` cookies, and a `SERVER` span. A
+//! 5xx answer for which no error was reported in the request is reported as `HttpError`.
 //!
 //! ```no_run
 //! # async fn run() {
@@ -68,6 +69,7 @@ where
         Box::pin(async move {
             let result = future.await;
             unit.finish(result.as_ref().ok().map(|r| r.status().as_u16()));
+            unit.report_status();
             result
         })
     }

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+Implements Tasalio SDK spec 1.6.0.
+
+- Events carry the `trace_id` and `span_id` of the unit of work they were made in.
+- `Outgoing::headers_with` and the reqwest middleware keep a `traceparent` the app set, add the identity to the app's `baggage` once, and send no `baggage` without identity. A target matches its host and subdomains only.
+- Repeated `baggage` and `cookie` headers on a request are joined before they are read.
+- `propagation_headers()` and `continue_from_headers` carry a request's trace, device, session and user into a queued job.
+- A `403` from `/v1/logs` or `/v1/traces` holds logs and spans for an hour instead of dropping them; `project_monthly_cap_exceeded` and `project_monthly_error_cap_exceeded` hold like the monthly cap.
+- `Basic` credentials made of letters only are filtered; `url_userinfo` covers an empty user and an `@` in the password.
+- The first send waits at most two seconds, or `request_timeout_ms` if lower, for `/v1/config`; a config that got no answer is asked again a minute later and applies when it lands.
+- The tower layer reports a 5xx answer that no error of the request explains as `HttpError`. A `tracing` span begun outside the request, such as tower-http's `TraceLayer`, no longer gives the request's spans and logs another trace.
+- Fixed: an outage dropped batches after three requests with no answer; OTLP retries slept on the sender thread and cut `Retry-After` to two seconds; the panic hook flushed after a panic it did not send, and reported a panic in a `before_*` hook, the logger or the transport as fatal; frames under `/usr/local/cargo` counted as the app's, and app crates named like `futures_*`, `tracing_*` or `rust_*` did not; a closed client came back in a forked child; an event could push an error out of a full queue, and a record with no room was reported as queued; an app's own reqwest client followed redirects; the `tracing` layer formatted fields for an inert client and skipped app targets that start with `tasalio`.
+
 ## 0.4.1
 
 - Spans send `url.full` and `http.url` without their query and with token-like path segments as `*`, and `url.path` and `http.target` the same way, whether the span came from `tracing`, `start_span` or a `before_send_span` hook (spec 1.5.1, section 19.5).

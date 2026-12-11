@@ -233,3 +233,29 @@ fn span_urls_lose_token_segments_and_queries() {
         assert_eq!(attribute(span, key), Some(json!({ "stringValue": want })), "{key}");
     }
 }
+
+#[test]
+fn only_the_sdks_own_target_is_left_out_and_an_inert_client_formats_nothing() {
+    let (client, sent) = client();
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(tasalio::tracing::layer(&client)), || {
+        tracing::info!(target: "tasalio_shop", "an app crate");
+        tracing::info!(target: "tasalio", "the SDK's own line");
+    });
+    assert!(client.flush(None));
+    let bodies: Vec<Value> = sent.logs.lock().unwrap().iter().map(|l| l["body"]["stringValue"].clone()).collect();
+    assert_eq!(bodies, [json!("an app crate")]);
+
+    struct Counted(Arc<Mutex<u32>>);
+    impl std::fmt::Debug for Counted {
+        fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+    let formatted = Arc::new(Mutex::new(0));
+    let inert = Client::new(Options::new().enabled(false));
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(tasalio::tracing::layer(&inert)), || {
+        tracing::error!(field = ?Counted(formatted.clone()), "boom");
+    });
+    assert_eq!(*formatted.lock().unwrap(), 0);
+}

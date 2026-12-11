@@ -29,17 +29,15 @@ pub(crate) fn traceparent(trace_id: &str, span_id: &str, sampled: bool) -> Strin
 
 /// `tasalio.device_id` and `tasalio.session_id` from a `baggage` header, still unvalidated.
 pub(crate) fn parse_baggage(header: &str) -> (Option<String>, Option<String>) {
-    let mut out = (None, None);
-    for member in header.split(',') {
-        let Some((key, value)) = member.split(';').next().and_then(|kv| kv.split_once('=')) else { continue };
-        let value = util::percent_decode(value.trim());
-        match key.trim() {
-            "tasalio.device_id" => out.0 = Some(value),
-            "tasalio.session_id" => out.1 = Some(value),
-            _ => {}
-        }
-    }
-    out
+    (baggage_member(header, "tasalio.device_id"), baggage_member(header, "tasalio.session_id"))
+}
+
+/// The last value of the `name` member of a `baggage` header, still unvalidated.
+pub(crate) fn baggage_member(header: &str, name: &str) -> Option<String> {
+    header.split(',').rev().find_map(|member| {
+        let (key, value) = member.split(';').next()?.split_once('=')?;
+        (key.trim() == name).then(|| util::percent_decode(value.trim()))
+    })
 }
 
 /// `tsl_did` and the session part of `tsl_ses` from a `Cookie` header.

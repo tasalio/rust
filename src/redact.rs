@@ -84,8 +84,12 @@ fn passes(check: Check, text: &str, caps: &Captures) -> bool {
     let found = &text[caps[0]..caps[1]];
     match check {
         Check::Credential => {
-            caps[4] != usize::MAX
-                && text[caps[4]..caps[5]].bytes().any(|b| b.is_ascii_digit() || b"._~+/=-".contains(&b))
+            if caps[4] == usize::MAX {
+                return false;
+            }
+            let token = &text.as_bytes()[caps[4]..caps[5]];
+            token.iter().any(|b| b.is_ascii_digit() || b"._~+/=-".contains(b))
+                || (token.iter().skip(1).any(u8::is_ascii_uppercase) && token.iter().any(u8::is_ascii_lowercase))
         }
         Check::Luhn => {
             let (before, after) = (&text.as_bytes()[..caps[0]], &text.as_bytes()[caps[1]..]);

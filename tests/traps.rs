@@ -179,3 +179,50 @@ async fn a_crawlers_request_makes_no_trace_and_keeps_its_errors() {
     assert_eq!(names, [json!("query"), json!("GET")], "only the browser's request is traced");
     assert_eq!(sent.errors.lock().unwrap().len(), 2, "a crawler's error is still captured");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn tower_reports_a_5xx_no_error_of_the_request_explains() {
+    let (client, sent) = client();
+    let handler = |req: Request<()>| async move {
+        if req.uri().path() == "/explained" {
+            tasalio::client().capture_error(&Failed);
+        }
+        let mut response = Response::new(());
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        Ok::<_, Infallible>(response)
+    };
+    let mut service = ServiceBuilder::new().layer(tasalio::tower::TasalioLayer::new(&client)).service_fn(handler);
+    for path in ["/plain", "/explained"] {
+        service.ready().await.unwrap().call(Request::get(path).body(()).unwrap()).await.unwrap();
+    }
+    let errors = sent.errors.lock().unwrap();
+    let values: Vec<&Value> = errors.iter().map(|e| &e["exceptions"][0]["value"]).collect();
+    assert_eq!(values, [&json!("GET /plain answered 500"), &json!("the ledger is closed")]);
+    assert_eq!(errors[0]["mechanism"], json!({ "type": "framework", "handled": false, "synthetic": true }));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn spans_under_a_trace_layer_outside_ours_join_the_requests_trace() {
+    use tracing::Instrument;
+    let (client, sent) = client();
+    let _subscriber = tracing_subscriber::registry().with(tasalio::tracing::layer(&client)).set_default();
+    let handler = |_: Request<()>| async {
+        tracing::info_span!("query").in_scope(|| ());
+        Ok::<_, Infallible>(Response::new(()))
+    };
+    let inner = ServiceBuilder::new().layer(tasalio::tower::TasalioLayer::new(&client)).service_fn(handler);
+    // What tower-http's TraceLayer does: a span begun before the request's scope, around it.
+    let mut service = tower::service_fn(move |req: Request<()>| {
+        let span = tracing::info_span!("http");
+        let call = span.in_scope(|| inner.clone().oneshot(req));
+        call.instrument(span)
+    });
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let request = Request::get("/ok").header("traceparent", traceparent).body(()).unwrap();
+    service.ready().await.unwrap().call(request).await.unwrap();
+    let spans = sent.spans.lock().unwrap();
+    let query = spans.iter().find(|s| s["name"] == "query").unwrap();
+    let server = spans.iter().find(|s| s["name"] == "GET").unwrap();
+    assert_eq!(query["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(query["parentSpanId"], server["spanId"]);
+}

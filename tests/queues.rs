@@ -1,6 +1,6 @@
 //! The queue's bounds and the flush that is awaited: bytes are freed from spans first and errors
 //! last, a request holds at most `max_batch_size` records and half that after no answer, and
-//! `flush_async` leaves the runtime's thread free.
+//! `flush_async` leaves the runtime's thread free; the first send waits for config at most two seconds.
 
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,4 +122,101 @@ async fn flush_async_leaves_the_runtime_free() {
     assert!(!client.flush_async(Some(Duration::from_millis(20))).await, "a flush past its timeout");
     assert!(started.elapsed() < Duration::from_millis(140), "the timeout was not kept: {:?}", started.elapsed());
     ticker.abort();
+}
+
+#[test]
+fn an_outage_spends_no_attempts_and_an_otlp_retry_never_blocks_the_sender() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let client = Client::new(options().logger(|_, _| {}).transport(move |request: HttpRequest| {
+        let (path, _) = read(&request);
+        let mut calls = seen.lock().unwrap();
+        calls.push(path.clone());
+        let tries = calls.iter().filter(|p| **p == path).count();
+        match path.as_str() {
+            "/v1/batch" if tries <= 5 => HttpResponse::default(),
+            "/v1/logs" if tries == 1 => {
+                HttpResponse { status: 503, headers: vec![("Retry-After".into(), "30".into())], body: Vec::new() }
+            }
+            _ => ACCEPTED,
+        }
+    }));
+    client.track("checkout", ());
+    for _ in 0..5 {
+        assert!(!client.flush(Some(Duration::from_secs(5))));
+    }
+    assert!(client.flush(Some(Duration::from_secs(5))), "the event outlived five requests with no answer");
+
+    client.log(Level::Info, "paid", ());
+    let started = Instant::now();
+    assert!(!client.flush(Some(Duration::from_secs(5))));
+    assert!(started.elapsed() < Duration::from_secs(1), "the sender slept on a retry: {:?}", started.elapsed());
+    client.__advance(Duration::from_secs(5));
+    client.flush(Some(Duration::from_secs(5)));
+    assert_eq!(calls.lock().unwrap().iter().filter(|p| *p == "/v1/logs").count(), 1, "Retry-After was cut short");
+    client.__advance(Duration::from_secs(30));
+    assert!(client.flush(Some(Duration::from_secs(5))));
+}
+
+#[test]
+fn an_event_never_pushes_out_an_error_and_a_record_without_room_is_not_queued() {
+    let errors = Arc::new(AtomicUsize::new(0));
+    let seen = errors.clone();
+    let client = Client::new(options().max_queue_size(1).logger(|_, _| {}).transport(move |request: HttpRequest| {
+        let (path, body) = read(&request);
+        if path == "/v1/errors" {
+            seen.fetch_add(body["errors"].as_array().map_or(0, Vec::len), Ordering::Relaxed);
+        }
+        ACCEPTED
+    }));
+    client.capture_message("the ledger is closed", Level::Error);
+    client.track("checkout", ());
+    client.flush(Some(Duration::from_secs(5)));
+    assert_eq!(errors.load(Ordering::Relaxed), 1);
+
+    let full = Client::new(options().max_queue_bytes(64).before_send(Some).logger(|_, _| {}).transport(|_| ACCEPTED));
+    assert_eq!(full.capture_message(&"x".repeat(200), Level::Error), None);
+}
+
+#[test]
+fn the_first_send_waits_two_seconds_for_config_and_a_late_config_still_applies() {
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let batches = Arc::new(AtomicUsize::new(0));
+    let (seen, sent) = (waits.clone(), batches.clone());
+    let client = Client::new(options().logger(|_, _| {}).transport(move |request: HttpRequest| {
+        let (path, _) = read(&request);
+        if path == "/v1/config" {
+            let mut waits = seen.lock().unwrap();
+            waits.push(request.timeout);
+            if waits.len() == 1 {
+                drop(waits);
+                std::thread::sleep(request.timeout);
+                return HttpResponse::default();
+            }
+            return HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"services":{"events":false}}"#.to_vec(),
+            };
+        }
+        if path == "/v1/batch" {
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
+        ACCEPTED
+    }));
+    let started = Instant::now();
+    client.track("checkout", ());
+    assert!(client.flush(Some(Duration::from_secs(5))));
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(*waits.lock().unwrap(), [Duration::from_secs(2)]);
+    assert_eq!(batches.load(Ordering::Relaxed), 1);
+
+    client.__advance(Duration::from_secs(61));
+    // The pass the clock wakes asks for the config after it answers its flushes.
+    client.flush(Some(Duration::from_secs(5)));
+    client.flush(Some(Duration::from_secs(5)));
+    assert_eq!(waits.lock().unwrap().len(), 2);
+    client.track("checkout", ());
+    client.flush(Some(Duration::from_secs(5)));
+    assert_eq!(batches.load(Ordering::Relaxed), 1, "the late config turned events off");
 }

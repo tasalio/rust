@@ -2,10 +2,10 @@
   "$comment": "Behaviour an SDK must show through its public API. Each SDK runs these against a scripted transport; the wire items it sends are what is asserted, never internal state.",
   "version": 1,
   "$notes": {
-    "capability": "common: every SDK. server: backend SDKs serving many people from one process (scopes, per-call identity, several clients). browser: the page-owned identity SDK; mobile SDKs run these too. mobile: the mobile SDKs' own app lifecycle.",
+    "capability": "common: every SDK. server: backend SDKs serving many people from one process (scopes, per-call identity, several clients). browser: the page-owned identity SDK; mobile SDKs run these too. mobile: the mobile SDKs' own app lifecycle. propagation: backends whose own instrumented HTTP client carries the trace and identity out, and whose events carry the trace.",
     "respond": "Responses served in order to the SDK's requests, each {status, body?, headers?, delayMs?}. Once exhausted, every request gets 202 {received, rejected: 0, errors: []}. `endpoint` restricts a response to requests for that path. Status 0 is a network failure: the request gets no answer. `delayMs` holds the answer that long.",
     "clients": "Named clients, each with its own key. Steps and expectations address one with `client`; the default is the first. A browser SDK only runs scenarios with one client.",
-    "steps": "{do, args?, client?} calls a public method. `withScope` and `enterScope` take nested `steps`. `parallel` runs `branches` concurrently; a {do: 'yield'} step waits one macrotask so branches interleave deterministically. `returns` asserts the (awaited) result; `throws` asserts the message of what the call threw. `error(message)` in args is a new Error with that message; `bigint(n)` is a BigInt. `scopeFromRequest` opens a fresh scope from a request `{headers}`: `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies. `request` runs nested steps inside a framework request `{method, route, path, headers, status}`. `hostFetch` makes a request through the runtime's own HTTP client, as the app would. `repeat` runs its nested steps `args[0]` times. `signal` sends the process a signal, such as SIGTERM, with no handler of the app's own installed; `crash` throws an uncaught error with the given message. `advance` moves the runner's fake clock by `args[0]` ms; holds, backoff and the sender's timers run on it, and nothing else triggers a send. `launch` (mobile) is a cold start of the app as `args[0]` `{version, build, storage}`: `storage` is `kept` (the default: what earlier launches in the scenario stored), `fresh` (a new install) or `unreadable` (reading the SDK's storage fails). `openDeepLink` (mobile) opens the app by the URL `args[0]`.",
+    "steps": "{do, args?, client?} calls a public method. `withScope` and `enterScope` take nested `steps`. `parallel` runs `branches` concurrently; a {do: 'yield'} step waits one macrotask so branches interleave deterministically. `returns` asserts the (awaited) result; `throws` asserts the message of what the call threw. `error(message)` in args is a new Error with that message; `bigint(n)` is a BigInt. `scopeFromRequest` opens a fresh scope from a request `{headers}`: `traceparent`, `baggage` and the `tsl_did`/`tsl_ses` cookies. `request` runs nested steps inside a framework request `{method, route, path, headers, status}`. `hostFetch` makes a request to `args[0]` through the runtime's own HTTP client, as the app would, with the headers `args[1]` the app set itself. `repeat` runs its nested steps `args[0]` times. `signal` sends the process a signal, such as SIGTERM, with no handler of the app's own installed; `crash` throws an uncaught error with the given message. `advance` moves the runner's fake clock by `args[0]` ms; holds, backoff and the sender's timers run on it, and nothing else triggers a send. `launch` (mobile) is a cold start of the app as `args[0]` `{version, build, storage}`: `storage` is `kept` (the default: what earlier launches in the scenario stored), `fresh` (a new install) or `unreadable` (reading the SDK's storage fails). `openDeepLink` (mobile) opens the app by the URL `args[0]`.",
     "hooks": "`options.hooks` names a hook behaviour instead of code: poisonProperty makes beforeTrack add a top-level BigInt field to events whose name is `poison`; addSecret makes beforeTrack set `note` and beforeSend set the first exception's value, both to `paid with xyz_sk_4eC39HqLyjWDarjtT1zdp7dc`; reentrant makes beforeSend and beforeTrack call track, captureMessage and flush on the same client before returning the record.",
     "expect": "`sent`: each entry must match at least one wire item (partial deep match; null means the key is absent or empty; an array matches element-wise from the start). `notSent`: no wire item may match. `requests`: exact count per endpoint of requests carrying at least one record (a request carrying only a client report is not counted). `errorCount`: {message: n} occurrences sent. `report`: entries that must appear in some request's client_report.discarded. Endpoints: /v1/batch events are `item` (the `batch[]` entries) and identify entries are `identify` (the `identify[]` entries); /v1/errors items are `item` (the `errors[]` entries). An error's message is `exceptions[0].value`. `hostRequests`: requests the app's own HTTP client made, matched by `url` and `headers` (null means the header is absent). `logged`: levels the SDK must have logged at least once. `spanCount`: spans sent in all. `cookies` and `storage`: see consent.json. `neverSent`: strings no request body may contain, checked on the decompressed bytes. `itemCount`: exact count of `item`s sent per endpoint; identify entries are not items. `first`: the endpoint of the first request that carries a record. `exitCode`: what the process exited with. `bodies`: {endpoint: match}, where every request to that endpoint carrying a record must have a body that matches (partial deep match, matchers apply).",
     "pseudoSteps": "{do: 'value', args: [v]} makes the enclosing callback return v. {do: 'throw', args: [message]} throws new Error(message). {do: 'close', await: false} starts close without waiting, and {do: 'awaitClose'} waits for that same close. `props(N)` in args is an object with N distinct string properties. `repeat(s,n)` inside a string argument is s repeated n times. `$key` inside a string argument or a `neverSent` entry is the client's own key.",
@@ -2179,6 +2179,256 @@
         "errorCount": {
           "boom": 1
         }
+      }
+    },
+    {
+      "name": "a traceparent the app set on an outgoing request is kept",
+      "capability": "propagation",
+      "options": {
+        "tracePropagationTargets": [
+          "api.internal"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "baggage": "tasalio.device_id=d1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.internal/x",
+                {
+                  "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "hostRequests": [
+          {
+            "url": "https://api.internal/x",
+            "headers": {
+              "traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a baggage the app set keeps its members and gains the identity",
+      "capability": "propagation",
+      "options": {
+        "tracePropagationTargets": [
+          "api.internal"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "baggage": "tasalio.device_id=d1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.internal/x",
+                {
+                  "baggage": "vendor=1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "hostRequests": [
+          {
+            "url": "https://api.internal/x",
+            "headers": {
+              "baggage": {
+                "contains": "vendor=1"
+              }
+            }
+          },
+          {
+            "url": "https://api.internal/x",
+            "headers": {
+              "baggage": {
+                "contains": "tasalio.device_id=d1"
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "no identity sends no baggage",
+      "capability": "propagation",
+      "options": {
+        "tracePropagationTargets": [
+          "api.internal"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {}
+            }
+          ],
+          "steps": [
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.internal/x"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "hostRequests": [
+          {
+            "url": "https://api.internal/x",
+            "headers": {
+              "traceparent": "any",
+              "baggage": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "a propagation target matches subdomains, never a host that only contains it",
+      "capability": "propagation",
+      "options": {
+        "tracePropagationTargets": [
+          "api.internal"
+        ]
+      },
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "baggage": "tasalio.device_id=d1"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://eu.api.internal/x"
+              ]
+            },
+            {
+              "do": "hostFetch",
+              "args": [
+                "https://api.internal.evil.io/x"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "hostRequests": [
+          {
+            "url": "https://eu.api.internal/x",
+            "headers": {
+              "traceparent": "any"
+            }
+          },
+          {
+            "url": "https://api.internal.evil.io/x",
+            "headers": {
+              "traceparent": null,
+              "baggage": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "an event made in a request carries the request's trace",
+      "capability": "propagation",
+      "steps": [
+        {
+          "do": "request",
+          "args": [
+            {
+              "method": "GET",
+              "route": "/",
+              "path": "/",
+              "headers": {
+                "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+              }
+            }
+          ],
+          "steps": [
+            {
+              "do": "track",
+              "args": [
+                "checkout_started"
+              ]
+            }
+          ]
+        },
+        {
+          "do": "flush"
+        }
+      ],
+      "expect": {
+        "sent": [
+          {
+            "endpoint": "/v1/batch",
+            "item": {
+              "name": "checkout_started",
+              "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "span_id": "any"
+            }
+          }
+        ]
       }
     }
   ]
