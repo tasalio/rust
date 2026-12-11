@@ -216,8 +216,7 @@ where
         let client = &self.client;
         let logs = self.logs && client.logs_at(level);
         let breadcrumbs = self.breadcrumbs && level >= Level::Info;
-        // The SDK's own lines go out under the target `tasalio`.
-        if (level < Level::Error && !logs && !breadcrumbs) || meta.target() == "tasalio" || ours() {
+        if (level < Level::Error && !logs && !breadcrumbs) || meta.target().starts_with("tasalio") || ours() {
             return;
         }
         if client.live().is_none() {
